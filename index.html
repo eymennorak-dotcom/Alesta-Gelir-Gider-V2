@@ -98,6 +98,8 @@
     let activeTab = "rapor";
     let reportDate = todayStr();
     let reportMonth = currentMonthStr();
+    let rangeStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().slice(0, 10);
+    let rangeEnd = todayStr();
     let syncStatus = "Yerel Mod";
     let cloudUnsub = null;
     let cloudApp = null;
@@ -288,12 +290,31 @@
       const restaurantAverageTicket = restaurantTickets > 0 ? restaurantRev / restaurantTickets : 0;
       const deliveryAverageTicket = deliveryTickets > 0 ? deliveryRev / deliveryTickets : 0;
       const netDiff = monthlyRev - monthlyExp;
-
-      // Weeks of selected month (1..5)
       const [yStr, mStr] = reportMonth.split("-");
       const year = Number(yStr) || new Date().getFullYear();
       const monthIdx = (Number(mStr) || 1) - 1;
       const lastDay = new Date(year, monthIdx + 1, 0).getDate();
+
+      // Ay sonu ciro tahmini: seçili ayın günlük ortalaması ile önceki ayın
+      // günlük ortalamasının ortalaması, seçili ayın toplam gün sayısıyla çarpılır.
+      const prevMonthDate = new Date(year, monthIdx, 0);
+      const prevYear = prevMonthDate.getFullYear();
+      const prevMonthNum = prevMonthDate.getMonth() + 1;
+      const prevMonthKey = `${prevYear}-${String(prevMonthNum).padStart(2, "0")}`;
+      const prevMonthDays = new Date(prevYear, prevMonthNum, 0).getDate();
+      const prevMonthRevs = state.revenues.filter(r => (r.date || "").startsWith(prevMonthKey));
+      const previousMonthRev = prevMonthRevs.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+      const currentMonthKey = currentMonthStr();
+      const today = new Date();
+      const elapsedDays = reportMonth < currentMonthKey ? lastDay
+        : reportMonth === currentMonthKey ? Math.min(lastDay, today.getDate()) : 0;
+      const currentDailyAverage = elapsedDays > 0 ? monthlyRev / elapsedDays : 0;
+      const previousDailyAverage = prevMonthDays > 0 ? previousMonthRev / prevMonthDays : 0;
+      const blendedDailyAverage = (currentDailyAverage + previousDailyAverage) / 2;
+      const forecastAvailable = elapsedDays > 0 && monthRevs.length > 0 && prevMonthRevs.length > 0;
+      const forecastMonthlyRevenue = forecastAvailable ? blendedDailyAverage * lastDay : 0;
+
+      // Weeks of selected month (1..5)
       const weekBuckets = [
         { label: "1. Hafta (1-7)", start: 1, end: Math.min(7, lastDay), total: 0 },
         { label: "2. Hafta (8-14)", start: 8, end: Math.min(14, lastDay), total: 0 },
@@ -343,7 +364,7 @@
         });
       }
 
-      return { dailyRev, weeklyRev, monthlyRev, monthlyExp, netDiff, weekDays, monthExps, weekBuckets, upcomingPayments, restaurantRev, deliveryRev, unclassifiedRev, monthlyTickets, restaurantTickets, deliveryTickets, averageTicket, restaurantAverageTicket, deliveryAverageTicket, monthDays, monthTrend };
+      return { dailyRev, weeklyRev, monthlyRev, monthlyExp, netDiff, weekDays, monthExps, weekBuckets, upcomingPayments, restaurantRev, deliveryRev, unclassifiedRev, monthlyTickets, restaurantTickets, deliveryTickets, averageTicket, restaurantAverageTicket, deliveryAverageTicket, monthDays, monthTrend, prevMonthKey, previousMonthRev, prevMonthDays, lastDay, elapsedDays, currentDailyAverage, previousDailyAverage, blendedDailyAverage, forecastMonthlyRevenue, forecastAvailable };
     }
 
     function computePartnerInvestments() {
@@ -362,6 +383,19 @@
     }
 
     function renderCharts(rep) {
+      const rows = getRangeReportRows();
+      const labels = rows.map(r => {
+        const d = new Date(r.date + "T12:00:00");
+        return d.toLocaleDateString("tr-TR", { day: "2-digit", month: "2-digit" });
+      });
+      const moneyAxis = { beginAtZero: true, ticks: { callback: v => Number(v).toLocaleString("tr-TR") + " ₺" } };
+      const tooltipMoney = { callbacks: { label: ctx => `${ctx.dataset.label}: ${fmtTL(ctx.raw)}` } };
+      const destroy = chart => { if (chart) chart.destroy(); };
+      destroy(chartRevenueTrend); destroy(chartTicketTrend); destroy(chartSegmentTrend);
+      destroy(chartDailyTicket); destroy(chartMonthlyDaily); destroy(chartWeekly); destroy(chartMonthlyWeeks);
+      chartRevenueTrend = chartTicketTrend = chartSegmentTrend = chartDailyTicket = null;
+      chartMonthlyDaily = chartWeekly = chartMonthlyWeeks = null;
+
       const c1 = document.getElementById("chartWeeklyDaily");
       const c2 = document.getElementById("chartMonthWeeks");
       const c3 = document.getElementById("chartMonthDaily");
@@ -369,109 +403,129 @@
       const c5 = document.getElementById("chartTicketTrend");
       const c6 = document.getElementById("chartSegmentTrend");
       const c7 = document.getElementById("chartDailyTicket");
-      if (chartRevenueTrend) { chartRevenueTrend.destroy(); chartRevenueTrend = null; }
-      if (chartTicketTrend) { chartTicketTrend.destroy(); chartTicketTrend = null; }
-      if (chartSegmentTrend) { chartSegmentTrend.destroy(); chartSegmentTrend = null; }
-      if (chartDailyTicket) { chartDailyTicket.destroy(); chartDailyTicket = null; }
-      if (chartMonthlyDaily) { chartMonthlyDaily.destroy(); chartMonthlyDaily = null; }
-      if (chartWeekly) { chartWeekly.destroy(); chartWeekly = null; }
-      if (chartMonthlyWeeks) { chartMonthlyWeeks.destroy(); chartMonthlyWeeks = null; }
 
-      if (c1) {
-        chartWeekly = new Chart(c1, {
-          type: "bar",
-          data: {
-            labels: rep.weekDays.map(d => d.dayLabel),
-            datasets: [{
-              label: "Günlük Ciro (₺)",
-              data: rep.weekDays.map(d => d.amt),
-              backgroundColor: "#0f766e",
-              borderRadius: 6
-            }]
-          },
-          options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            plugins: { legend: { display: false } },
-            scales: { y: { beginAtZero: true } }
-          }
-        });
-      }
+      if (c1) chartWeekly = new Chart(c1, {
+        type: "bar",
+        data: { labels, datasets: [{ label: "Günlük Toplam Ciro (₺)", data: rows.map(r => r.total), backgroundColor: "#0f766e", borderRadius: 5 }] },
+        options: { responsive: true, maintainAspectRatio: false, plugins: { tooltip: tooltipMoney, legend: { display: false } }, scales: { y: moneyAxis } }
+      });
 
       if (c2) {
+        const weeks = new Map();
+        rows.forEach(r => {
+          const d = new Date(r.date + "T12:00:00");
+          const monday = new Date(d); monday.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+          const key = monday.toISOString().slice(0, 10);
+          if (!weeks.has(key)) weeks.set(key, { label: monday.toLocaleDateString("tr-TR", { day: "2-digit", month: "2-digit" }), total: 0 });
+          weeks.get(key).total += r.total;
+        });
+        const weekRows = [...weeks.values()];
         chartMonthlyWeeks = new Chart(c2, {
           type: "bar",
-          data: {
-            labels: rep.weekBuckets.map(w => w.label),
-            datasets: [{
-              label: "Haftalık Toplam Gelir (₺)",
-              data: rep.weekBuckets.map(w => w.total),
-              backgroundColor: "#1e293b",
-              borderRadius: 6
-            }]
-          },
-          options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            plugins: { legend: { display: false } },
-            scales: { y: { beginAtZero: true } }
-          }
+          data: { labels: weekRows.map(w => w.label), datasets: [{ label: "Haftalık Toplam Ciro (₺)", data: weekRows.map(w => w.total), backgroundColor: "#1e293b", borderRadius: 5 }] },
+          options: { responsive: true, maintainAspectRatio: false, plugins: { tooltip: tooltipMoney, legend: { display: false } }, scales: { y: moneyAxis } }
         });
       }
 
-      if (c3) {
-        chartMonthlyDaily = new Chart(c3, {
-          type: "line",
-          data: {
-            labels: rep.monthDays.map(d => d.label),
-            datasets: [
-              { label: "Restoran Tarafı", data: rep.monthDays.map(d => d.restaurant), borderColor: "#0f766e", backgroundColor: "rgba(15,118,110,.10)", tension: .25 },
-              { label: "Paket Servis", data: rep.monthDays.map(d => d.delivery), borderColor: "#2563eb", backgroundColor: "rgba(37,99,235,.08)", tension: .25 },
-              { label: "Toplam Ciro", data: rep.monthDays.map(d => d.total), borderColor: "#1e293b", borderDash: [5,4], tension: .25 }
-            ]
-          },
-          options: { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false }, scales: { y: { beginAtZero: true } } }
-        });
-      }
+      if (c3) chartMonthlyDaily = new Chart(c3, {
+        type: "line",
+        data: { labels, datasets: [
+          { label: "Restoran Tarafı (₺)", data: rows.map(r => r.restaurant), borderColor: "#0f766e", backgroundColor: "rgba(15,118,110,.10)", tension: .2 },
+          { label: "Paket Servis (₺)", data: rows.map(r => r.delivery), borderColor: "#2563eb", backgroundColor: "rgba(37,99,235,.08)", tension: .2 },
+          { label: "Toplam Ciro (₺)", data: rows.map(r => r.total), borderColor: "#1e293b", borderDash: [5,4], tension: .2 }
+        ] },
+        options: { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false }, plugins: { tooltip: tooltipMoney }, scales: { y: moneyAxis } }
+      });
 
-      if (c4) {
-        chartRevenueTrend = new Chart(c4, {
-          type: "line",
-          data: { labels: rep.monthTrend.map(m => m.label), datasets: [{ label: "Toplam Ciro (₺)", data: rep.monthTrend.map(m => m.total), borderColor: "#0f766e", backgroundColor: "rgba(15,118,110,.12)", fill: true, tension: .25, pointRadius: 3 }] },
-          options: { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false }, plugins: { tooltip: { callbacks: { label: ctx => `${ctx.dataset.label}: ${fmtTL(ctx.raw)}` } } }, scales: { y: { beginAtZero: true, ticks: { callback: v => Number(v).toLocaleString("tr-TR") + " ₺" } } } }
-        });
-      }
+      if (c4) chartRevenueTrend = new Chart(c4, {
+        type: "line",
+        data: { labels, datasets: [{ label: "Toplam Ciro (₺)", data: rows.map(r => r.total), borderColor: "#0f766e", backgroundColor: "rgba(15,118,110,.12)", fill: true, tension: .2, pointRadius: 2 }] },
+        options: { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false }, plugins: { tooltip: tooltipMoney }, scales: { y: moneyAxis } }
+      });
 
-      if (c5) {
-        chartTicketTrend = new Chart(c5, {
-          type: "line",
-          data: { labels: rep.monthTrend.map(m => m.label), datasets: [{ label: "Fiş Başı Ortalama (₺)", data: rep.monthTrend.map(m => m.tickets ? m.averageTicket : null), borderColor: "#d97706", backgroundColor: "rgba(217,119,6,.12)", tension: .25, spanGaps: false, pointRadius: 3 }] },
-          options: { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false }, plugins: { tooltip: { callbacks: { label: ctx => ctx.raw == null ? "Fiş verisi yok" : `${ctx.dataset.label}: ${fmtTL(ctx.raw)}` } } }, scales: { y: { beginAtZero: true, ticks: { callback: v => Number(v).toLocaleString("tr-TR") + " ₺" } } } }
-        });
-      }
+      if (c5) chartTicketTrend = new Chart(c5, {
+        type: "line",
+        data: { labels, datasets: [{ label: "Fiş Başı Ortalama (₺)", data: rows.map(r => r.tickets ? r.average : null), borderColor: "#d97706", tension: .2, spanGaps: false, pointRadius: 2 }] },
+        options: { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false }, plugins: { tooltip: { callbacks: { label: ctx => ctx.raw == null ? "Fiş verisi yok" : `${ctx.dataset.label}: ${fmtTL(ctx.raw)}` } } }, scales: { y: moneyAxis } }
+      });
 
-      if (c6) {
-        chartSegmentTrend = new Chart(c6, {
-          type: "bar",
-          data: { labels: rep.monthTrend.map(m => m.label), datasets: [
-            { label: "Restoran Tarafı (₺)", data: rep.monthTrend.map(m => m.restaurant), backgroundColor: "#0f766e", borderRadius: 4 },
-            { label: "Paket Servis (₺)", data: rep.monthTrend.map(m => m.delivery), backgroundColor: "#2563eb", borderRadius: 4 }
-          ] },
-          options: { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false }, scales: { x: { stacked: true }, y: { stacked: true, beginAtZero: true, ticks: { callback: v => Number(v).toLocaleString("tr-TR") + " ₺" } } }, plugins: { tooltip: { callbacks: { label: ctx => `${ctx.dataset.label}: ${fmtTL(ctx.raw)}` } } } }
-        });
-      }
+      if (c6) chartSegmentTrend = new Chart(c6, {
+        type: "bar",
+        data: { labels, datasets: [
+          { label: "Restoran Tarafı (₺)", data: rows.map(r => r.restaurant), backgroundColor: "#0f766e", borderRadius: 3 },
+          { label: "Paket Servis (₺)", data: rows.map(r => r.delivery), backgroundColor: "#2563eb", borderRadius: 3 }
+        ] },
+        options: { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false }, scales: { x: { stacked: true }, y: { ...moneyAxis, stacked: true } }, plugins: { tooltip: tooltipMoney } }
+      });
 
-      if (c7) {
-        chartDailyTicket = new Chart(c7, {
-          type: "line",
-          data: { labels: rep.monthDays.map(d => d.label), datasets: [
-            { label: "Genel Fiş Başı (₺)", data: rep.monthDays.map(d => d.tickets ? d.averageTicket : null), borderColor: "#d97706", tension: .25, spanGaps: false },
-            { label: "Restoran Fiş Başı (₺)", data: rep.monthDays.map(d => d.restaurantTickets ? d.restaurantAverageTicket : null), borderColor: "#0f766e", tension: .25, spanGaps: false },
-            { label: "Paket Servis Fiş Başı (₺)", data: rep.monthDays.map(d => d.deliveryTickets ? d.deliveryAverageTicket : null), borderColor: "#2563eb", tension: .25, spanGaps: false }
-          ] },
-          options: { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false }, plugins: { tooltip: { callbacks: { label: ctx => ctx.raw == null ? `${ctx.dataset.label}: fiş verisi yok` : `${ctx.dataset.label}: ${fmtTL(ctx.raw)}` } } }, scales: { y: { beginAtZero: true, ticks: { callback: v => Number(v).toLocaleString("tr-TR") + " ₺" } } } }
-        });
+      if (c7) chartDailyTicket = new Chart(c7, {
+        type: "line",
+        data: { labels, datasets: [
+          { label: "Genel Fiş Başı (₺)", data: rows.map(r => r.tickets ? r.average : null), borderColor: "#d97706", tension: .2, spanGaps: false },
+          { label: "Restoran Fiş Başı (₺)", data: rows.map(r => r.restTickets ? r.restaurant / r.restTickets : null), borderColor: "#0f766e", tension: .2, spanGaps: false },
+          { label: "Paket Servis Fiş Başı (₺)", data: rows.map(r => r.packTickets ? r.delivery / r.packTickets : null), borderColor: "#2563eb", tension: .2, spanGaps: false }
+        ] },
+        options: { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false }, plugins: { tooltip: { callbacks: { label: ctx => ctx.raw == null ? `${ctx.dataset.label}: fiş verisi yok` : `${ctx.dataset.label}: ${fmtTL(ctx.raw)}` } } }, scales: { y: moneyAxis } }
+      });
+    }
+
+    function csvCell(value) {
+      const text = String(value ?? "").replace(/"/g, '""');
+      return `"${text}"`;
+    }
+
+    function downloadExcel(filename, headers, rows) {
+      const csv = [headers, ...rows].map(row => row.map(csvCell).join(";")).join("\r\n");
+      const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename.endsWith(".csv") ? filename : filename + ".csv";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
+
+    function exportRevenueExcel() {
+      const rows = [...state.revenues].sort((a,b) => (a.date || "").localeCompare(b.date || ""));
+      downloadExcel("ciro_kayitlari", ["Tarih", "Ciro Türü", "Kanal", "Açıklama", "Fiş Adedi", "Giren Ortak", "Tutar (TL)"],
+        rows.map(r => [r.date, getRevenueSegment(r), r.channel || "", r.desc || "", Number(r.ticketCount) || 0, r.partner || "", Number(r.amount) || 0]));
+    }
+
+    function exportExpenseExcel() {
+      const rows = [...state.expenses].sort((a,b) => (a.date || "").localeCompare(b.date || ""));
+      downloadExcel("gider_kayitlari", ["Tarih", "Kategori", "Açıklama", "Giren Ortak", "Tutar (TL)"],
+        rows.map(e => [e.date, e.category || "", e.desc || "", e.partner || "", Number(e.amount) || 0]));
+    }
+
+    function getRangeReportRows() {
+      if (!rangeStart || !rangeEnd || rangeStart > rangeEnd) return [];
+      const dates = [];
+      const cursor = new Date(rangeStart + "T12:00:00");
+      const last = new Date(rangeEnd + "T12:00:00");
+      while (cursor <= last) {
+        dates.push(cursor.toISOString().slice(0, 10));
+        cursor.setDate(cursor.getDate() + 1);
       }
+      const result = dates.map(date => {
+        const day = state.revenues.filter(r => r.date === date);
+        const restaurant = day.filter(r => getRevenueSegment(r) === "Restoran Tarafı");
+        const delivery = day.filter(r => getRevenueSegment(r) === "Paket Servis");
+        const sum = arr => arr.reduce((a, r) => a + (Number(r.amount) || 0), 0);
+        const tickets = arr => arr.reduce((a, r) => a + (Number(r.ticketCount) || 0), 0);
+        const restAmount = sum(restaurant), packAmount = sum(delivery), total = sum(day);
+        const restTickets = tickets(restaurant), packTickets = tickets(delivery), totalTickets = tickets(day);
+        return { date, restaurant: restAmount, delivery: packAmount, total, restTickets, packTickets, tickets: totalTickets, average: totalTickets ? total / totalTickets : 0 };
+      });
+      return result;
+    }
+
+    function exportReportExcel() {
+      const rows = getRangeReportRows();
+      downloadExcel(`ciro_raporu_${rangeStart}_${rangeEnd}`,
+        ["Tarih", "Restoran Cirosu (TL)", "Paket Servis Cirosu (TL)", "Toplam Ciro (TL)", "Restoran Fiş", "Paket Servis Fiş", "Toplam Fiş", "Fiş Başı Ortalama (TL)"],
+        rows.map(r => [r.date, r.restaurant, r.delivery, r.total, r.restTickets, r.packTickets, r.tickets, r.average]));
     }
 
     function render() {
@@ -536,7 +590,7 @@
           </div>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
           <div class="bg-white rounded-xl border border-slate-200 p-4">
             <div class="text-xs font-semibold text-slate-500">TOPLAM GELİR (${reportMonth})</div>
             <div class="text-2xl font-bold text-teal-700 mt-1 tabular-nums">${fmtTL(rep.monthlyRev)}</div>
@@ -551,6 +605,13 @@
             <div class="text-xs font-semibold text-slate-500">ARADAKİ FARK (NET)</div>
             <div class="text-2xl font-bold mt-1 tabular-nums ${rep.netDiff >= 0 ? "text-emerald-700" : "text-red-700"}">${fmtTL(rep.netDiff)}</div>
             <div class="text-xs text-slate-500 mt-2">Toplam Gelir − Toplam Gider</div>
+          </div>
+          <div class="bg-white rounded-xl border border-slate-200 p-4 ring-1 ring-teal-100">
+            <div class="text-xs font-semibold text-slate-500">AY SONU TAHMİNİ CİRO</div>
+            <div class="text-2xl font-bold text-indigo-700 mt-1 tabular-nums">${rep.forecastAvailable ? fmtTL(rep.forecastMonthlyRevenue) : "Veri bekleniyor"}</div>
+            <div class="text-xs text-slate-500 mt-2">Gerçekleşen: <b>${fmtTL(rep.monthlyRev)}</b> · ${rep.elapsedDays}/${rep.lastDay} gün</div>
+            <div class="text-xs text-slate-500 mt-1">Günlük ort.: ${fmtTL(rep.currentDailyAverage)} · Önceki ay: ${fmtTL(rep.previousDailyAverage)}</div>
+            <div class="text-xs text-slate-400 mt-1">İki günlük ortalamanın ortalaması × ${rep.lastDay} gün</div>
           </div>
         </div>
 
@@ -576,38 +637,66 @@
         </div>
         ${rep.unclassifiedRev > 0 ? `<div class="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-800">Eski kayıtlar içinde restoran/paket servis olarak sınıflandırılamayan ${fmtTL(rep.unclassifiedRev)} tutarında ciro var. Bu kayıtlar toplam ciroya dahildir; ayrıştırma için ilgili kaydın açıklamasında “restoran” veya “paket” ifadesi bulunmalıdır.</div>` : ""}
 
+        <section class="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
+          <div class="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <h2 class="text-sm font-bold text-slate-800">Tarih Aralığına Göre Ciro Raporu</h2>
+              <p class="text-xs text-slate-500">Başlangıç ve bitiş tarihini seçerek her günün restoran, paket servis ve toplam cirosunu inceleyin.</p>
+            </div>
+            <button id="exportReportBtn" type="button" class="bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-3 py-2 text-xs font-semibold">Excel'e Aktar</button>
+          </div>
+          <div class="flex flex-wrap gap-3 items-end">
+            <div><label class="block text-xs font-semibold text-slate-500 mb-1">Başlangıç</label><input id="rangeStartInput" type="date" value="${rangeStart}" class="border border-slate-300 rounded-lg px-3 py-1.5 text-sm" /></div>
+            <div><label class="block text-xs font-semibold text-slate-500 mb-1">Bitiş</label><input id="rangeEndInput" type="date" value="${rangeEnd}" class="border border-slate-300 rounded-lg px-3 py-1.5 text-sm" /></div>
+          </div>
+          ${(() => {
+            const rows = getRangeReportRows();
+            const total = rows.reduce((a,r) => a+r.total, 0);
+            const restaurant = rows.reduce((a,r) => a+r.restaurant, 0);
+            const delivery = rows.reduce((a,r) => a+r.delivery, 0);
+            const tickets = rows.reduce((a,r) => a+r.tickets, 0);
+            return `<div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Ciro</div><b class="text-base">${fmtTL(total)}</b></div>
+              <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Restoran</div><b class="text-base text-teal-700">${fmtTL(restaurant)}</b></div>
+              <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Paket Servis</div><b class="text-base text-blue-700">${fmtTL(delivery)}</b></div>
+              <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Fiş / Fiş Başı</div><b class="text-base">${tickets.toLocaleString("tr-TR")} / ${tickets ? fmtTL(total/tickets) : "—"}</b></div>
+            </div>
+            <div class="overflow-x-auto"><table class="w-full text-xs sm:text-sm text-left"><thead class="bg-slate-100 text-slate-600"><tr><th class="p-2">Tarih</th><th class="p-2 text-right">Restoran</th><th class="p-2 text-right">Paket Servis</th><th class="p-2 text-right">Toplam Ciro</th><th class="p-2 text-right">Fiş</th><th class="p-2 text-right">Fiş Başı</th></tr></thead><tbody class="divide-y divide-slate-100">${rows.map(r => `<tr><td class="p-2">${r.date}</td><td class="p-2 text-right">${fmtTL(r.restaurant)}</td><td class="p-2 text-right">${fmtTL(r.delivery)}</td><td class="p-2 text-right font-semibold">${fmtTL(r.total)}</td><td class="p-2 text-right">${r.tickets}</td><td class="p-2 text-right">${r.tickets ? fmtTL(r.average) : "—"}</td></tr>`).join("") || `<tr><td colspan="6" class="p-4 text-center text-slate-400">Bu tarih aralığında ciro kaydı yok.</td></tr>`}</tbody></table></div>`;
+          })()}
+        </section>
+
         <div class="bg-white rounded-xl border border-slate-200 p-4">
-          <h2 class="text-sm font-bold text-slate-800 mb-1">Aylık Ciro Gidişatı – Son 12 Ay</h2>
-          <p class="text-xs text-slate-500 mb-3">Seçili ay dahil geriye dönük 12 aylık toplam ciro</p>
+          <h2 class="text-sm font-bold text-slate-800 mb-1">Seçili Tarih Aralığında Günlük Toplam Ciro</h2>
+          <p class="text-xs text-slate-500 mb-3">Başlangıç ve bitiş tarihine göre günlük ciro değişimi</p>
           <div class="h-64"><canvas id="chartRevenueTrend"></canvas></div>
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div class="bg-white rounded-xl border border-slate-200 p-4">
-            <h2 class="text-sm font-bold text-slate-800 mb-1">Fiş Başı Ortalama Gidişatı – Son 12 Ay</h2>
-            <p class="text-xs text-slate-500 mb-3">Aylık toplam ciro / girilen toplam fiş adedi</p>
+            <h2 class="text-sm font-bold text-slate-800 mb-1">Seçili Tarih Aralığında Fiş Başı Ortalama</h2>
+            <p class="text-xs text-slate-500 mb-3">Her günün toplam cirosu / o gün girilen fiş adedi</p>
             <div class="h-64"><canvas id="chartTicketTrend"></canvas></div>
           </div>
           <div class="bg-white rounded-xl border border-slate-200 p-4">
-            <h2 class="text-sm font-bold text-slate-800 mb-1">Restoran – Paket Servis Aylık Karşılaştırma</h2>
-            <p class="text-xs text-slate-500 mb-3">Aylık ciro katkıları, üst üste gösterim</p>
+            <h2 class="text-sm font-bold text-slate-800 mb-1">Seçili Tarih Aralığında Restoran – Paket Servis</h2>
+            <p class="text-xs text-slate-500 mb-3">Günlük restoran ve paket servis ciroları, üst üste gösterim</p>
             <div class="h-64"><canvas id="chartSegmentTrend"></canvas></div>
           </div>
         </div>
 
         <div class="bg-white rounded-xl border border-slate-200 p-4">
-          <h2 class="text-sm font-bold text-slate-800 mb-1">Günlük Fiş Başı Tutar Takibi – ${reportMonth}</h2>
+          <h2 class="text-sm font-bold text-slate-800 mb-1">Günlük Fiş Başı Tutar Takibi – ${rangeStart} / ${rangeEnd}</h2>
           <p class="text-xs text-slate-500 mb-3">Genel, restoran ve paket servis ortalama fiş tutarları</p>
           <div class="h-64"><canvas id="chartDailyTicket"></canvas></div>
         </div>
 
         <div class="bg-white rounded-xl border border-slate-200 p-4">
-          <h2 class="text-sm font-bold text-slate-800 mb-3">Aylık Günlük Ciro Trendi – Restoran / Paket / Toplam</h2>
+          <h2 class="text-sm font-bold text-slate-800 mb-3">Seçili Tarih Aralığında Günlük Ciro Trendi – Restoran / Paket / Toplam</h2>
           <div class="h-72"><canvas id="chartMonthDaily"></canvas></div>
         </div>
 
         <div class="bg-white rounded-xl border border-slate-200 p-4">
-          <h2 class="text-sm font-bold text-slate-800 mb-3">Günlük Ciro ve Fiş Detayı (${reportMonth})</h2>
+          <h2 class="text-sm font-bold text-slate-800 mb-3">Günlük Ciro ve Fiş Detayı (${rangeStart} – ${rangeEnd})</h2>
           <div class="overflow-x-auto">
             <table class="w-full text-xs sm:text-sm text-left">
               <thead class="bg-slate-100 text-slate-600"><tr><th class="p-2">Tarih</th><th class="p-2 text-right">Restoran</th><th class="p-2 text-right">Paket Servis</th><th class="p-2 text-right">Toplam</th><th class="p-2 text-right">Fiş</th><th class="p-2 text-right">Fiş Başı</th></tr></thead>
@@ -620,11 +709,11 @@
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div class="bg-white rounded-xl border border-slate-200 p-4">
-            <h2 class="text-sm font-bold text-slate-800 mb-3">Haftalık Ciro (Günlük Bar Grafiği)</h2>
+            <h2 class="text-sm font-bold text-slate-800 mb-3">Seçili Tarih Aralığında Günlük Ciro</h2>
             <div class="h-60"><canvas id="chartWeeklyDaily"></canvas></div>
           </div>
           <div class="bg-white rounded-xl border border-slate-200 p-4">
-            <h2 class="text-sm font-bold text-slate-800 mb-3">Ayın Haftalarına Göre Toplam Gelir (Bar Grafiği)</h2>
+            <h2 class="text-sm font-bold text-slate-800 mb-3">Seçili Tarih Aralığında Haftalık Ciro</h2>
             <div class="h-60"><canvas id="chartMonthWeeks"></canvas></div>
           </div>
         </div>
@@ -725,6 +814,7 @@
           </div>
         </form>
 
+        <div class="flex justify-end"><button id="exportRevenueBtn" type="button" class="bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-3 py-2 text-xs font-semibold">Ciro Kayıtlarını Excel'e Aktar</button></div>
         <div class="bg-white rounded-xl border border-slate-200 overflow-x-auto">
           <table class="w-full text-xs sm:text-sm text-left">
             <thead class="bg-slate-100 text-slate-700">
@@ -780,6 +870,7 @@
           </div>
         </form>
 
+        <div class="flex justify-end"><button id="exportExpenseBtn" type="button" class="bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-3 py-2 text-xs font-semibold">Gider Kayıtlarını Excel'e Aktar</button></div>
         <div class="bg-white rounded-xl border border-slate-200 overflow-x-auto">
           <table class="w-full text-xs sm:text-sm text-left">
             <thead class="bg-slate-100 text-slate-700">
@@ -975,6 +1066,26 @@
 
       const mInp = document.getElementById("repMonthInput");
       if (mInp) mInp.addEventListener("change", e => { reportMonth = e.target.value || currentMonthStr(); render(); });
+
+      const rangeStartInp = document.getElementById("rangeStartInput");
+      if (rangeStartInp) rangeStartInp.addEventListener("change", e => {
+        rangeStart = e.target.value || rangeStart;
+        if (rangeStart > rangeEnd) rangeEnd = rangeStart;
+        render();
+      });
+      const rangeEndInp = document.getElementById("rangeEndInput");
+      if (rangeEndInp) rangeEndInp.addEventListener("change", e => {
+        rangeEnd = e.target.value || rangeEnd;
+        if (rangeEnd < rangeStart) rangeStart = rangeEnd;
+        render();
+      });
+
+      const exportReportBtn = document.getElementById("exportReportBtn");
+      if (exportReportBtn) exportReportBtn.addEventListener("click", exportReportExcel);
+      const exportRevenueBtn = document.getElementById("exportRevenueBtn");
+      if (exportRevenueBtn) exportRevenueBtn.addEventListener("click", exportRevenueExcel);
+      const exportExpenseBtn = document.getElementById("exportExpenseBtn");
+      if (exportExpenseBtn) exportExpenseBtn.addEventListener("click", exportExpenseExcel);
 
       const revForm = document.getElementById("revForm");
       if (revForm) revForm.addEventListener("submit", e => {
