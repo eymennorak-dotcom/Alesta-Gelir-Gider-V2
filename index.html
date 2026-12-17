@@ -344,24 +344,27 @@
       const forecastAvailable = elapsedDays > 0 && currentMonthRecordedDays > 0 && previousMonthRecordedDays > 0;
       const forecastMonthlyRevenue = forecastAvailable ? blendedDailyAverage * lastDay : 0;
 
-      // Haftalık kıyas: bu haftanın pazartesi-bugün arası ile önceki
-      // haftanın aynı gün sayısına denk gelen dönemi karşılaştırılır.
+      // Haftalık kıyas: devam eden günü dahil etme. Pazartesiden düne kadar
+      // gerçekleşen günleri, önceki haftanın aynı günleriyle karşılaştır.
       const weekToday = new Date();
       weekToday.setHours(0, 0, 0, 0);
+      const completedWeekDays = (weekToday.getDay() + 6) % 7; // Pzt=0 ... Paz=6
       const currentWeekStartDate = new Date(weekToday);
-      currentWeekStartDate.setDate(weekToday.getDate() - ((weekToday.getDay() + 6) % 7));
+      currentWeekStartDate.setDate(weekToday.getDate() - completedWeekDays);
+      const currentWeekEndDate = new Date(weekToday);
+      currentWeekEndDate.setDate(weekToday.getDate() - 1);
       const previousWeekStartDate = new Date(currentWeekStartDate);
       previousWeekStartDate.setDate(previousWeekStartDate.getDate() - 7);
+      const previousWeekEndDate = new Date(currentWeekEndDate);
+      previousWeekEndDate.setDate(previousWeekEndDate.getDate() - 7);
       const toLocalISO = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
       const currentWeekStart = toLocalISO(currentWeekStartDate);
-      const currentWeekEnd = toLocalISO(weekToday);
+      const currentWeekEnd = toLocalISO(currentWeekEndDate);
       const previousWeekStart = toLocalISO(previousWeekStartDate);
-      const previousWeekEndDate = new Date(weekToday);
-      previousWeekEndDate.setDate(previousWeekEndDate.getDate() - 7);
       const previousWeekEnd = toLocalISO(previousWeekEndDate);
-      const currentWeekRev = state.revenues.filter(r => r.date >= currentWeekStart && r.date <= currentWeekEnd).reduce((a,r) => a + (Number(r.amount)||0), 0);
-      const previousWeekRev = state.revenues.filter(r => r.date >= previousWeekStart && r.date <= previousWeekEnd).reduce((a,r) => a + (Number(r.amount)||0), 0);
-      const weekChangePercent = previousWeekRev > 0 ? ((currentWeekRev - previousWeekRev) / previousWeekRev) * 100 : null;
+      const currentWeekRev = completedWeekDays > 0 ? state.revenues.filter(r => r.date >= currentWeekStart && r.date <= currentWeekEnd).reduce((a,r) => a + (Number(r.amount)||0), 0) : 0;
+      const previousWeekRev = completedWeekDays > 0 ? state.revenues.filter(r => r.date >= previousWeekStart && r.date <= previousWeekEnd).reduce((a,r) => a + (Number(r.amount)||0), 0) : 0;
+      const weekChangePercent = completedWeekDays > 0 && previousWeekRev > 0 ? ((currentWeekRev - previousWeekRev) / previousWeekRev) * 100 : null;
 
       // Weeks of selected month (1..5)
       const weekBuckets = [
@@ -669,15 +672,15 @@
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
               <div class="text-xs font-semibold text-slate-500">HAFTALIK CİRO KARŞILAŞTIRMASI</div>
-              <div class="text-xs text-slate-500 mt-1">Bu hafta (${rep.currentWeekStart} – ${rep.currentWeekEnd}) · Önceki hafta aynı günlere göre (${rep.previousWeekStart} – ${rep.previousWeekEnd})</div>
+              <div class="text-xs text-slate-500 mt-1">Bu hafta (düne kadar: ${rep.currentWeekStart} – ${rep.currentWeekEnd}) · Önceki haftanın aynı günleri (${rep.previousWeekStart} – ${rep.previousWeekEnd})</div>
             </div>
             <div class="text-right">
               <div class="text-xl font-bold ${rep.weekChangePercent === null ? "text-slate-500" : rep.weekChangePercent >= 0 ? "text-emerald-700" : "text-rose-700"}">${rep.weekChangePercent === null ? "Karşılaştırma için veri yok" : `${rep.weekChangePercent > 0 ? "+" : ""}${rep.weekChangePercent.toLocaleString("tr-TR", {maximumFractionDigits:1})}%`}</div>
-              <div class="text-xs text-slate-500">${rep.weekChangePercent === null ? "Önceki dönemde ciro kaydı bulunmuyor" : rep.weekChangePercent >= 0 ? "Önceki döneme göre artış" : "Önceki döneme göre azalış"}</div>
+              <div class="text-xs text-slate-500">${rep.weekChangePercent === null ? "Önceki dönemde ciro kaydı bulunmuyor veya henüz tamamlanmış gün yok" : rep.weekChangePercent >= 0 ? "Önceki döneme göre artış" : "Önceki döneme göre azalış"}</div>
             </div>
           </div>
           <div class="grid grid-cols-2 gap-3 mt-3 text-sm">
-            <div class="bg-slate-50 rounded-lg p-3"><div class="text-xs text-slate-500">Bu hafta ciro</div><b>${fmtTL(rep.currentWeekRev)}</b></div>
+            <div class="bg-slate-50 rounded-lg p-3"><div class="text-xs text-slate-500">Bu hafta (düne kadar)</div><b>${fmtTL(rep.currentWeekRev)}</b></div>
             <div class="bg-slate-50 rounded-lg p-3"><div class="text-xs text-slate-500">Önceki hafta aynı günler</div><b>${fmtTL(rep.previousWeekRev)}</b></div>
           </div>
         </section>
