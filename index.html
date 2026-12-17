@@ -257,6 +257,29 @@
       return "Belirtilmemiş";
     }
 
+    // Fiş ortalamasında yalnızca fiş adedi girilmiş günlerin cirosunu kullan.
+    // Ciro kaydı olup fiş adedi 0/boş olan günler ortalamayı etkilemez.
+    function getTicketAverage(rows, segment = null) {
+      const byDay = new Map();
+      rows.forEach(r => {
+        if (segment && getRevenueSegment(r) !== segment) return;
+        const date = r.date || "";
+        if (!date) return;
+        const day = byDay.get(date) || { amount: 0, tickets: 0 };
+        day.amount += Number(r.amount) || 0;
+        day.tickets += Math.max(0, Number(r.ticketCount) || 0);
+        byDay.set(date, day);
+      });
+      let amount = 0, tickets = 0;
+      byDay.forEach(day => {
+        if (day.tickets > 0) {
+          amount += day.amount;
+          tickets += day.tickets;
+        }
+      });
+      return { amount, tickets, average: tickets > 0 ? amount / tickets : 0 };
+    }
+
     function computeReport() {
       const refD = new Date(reportDate + "T12:00:00");
       const dailyRev = state.revenues
@@ -283,12 +306,15 @@
       const restaurantRev = monthRevs.filter(r => getRevenueSegment(r) === "Restoran Tarafı").reduce((s, r) => s + (Number(r.amount) || 0), 0);
       const deliveryRev = monthRevs.filter(r => getRevenueSegment(r) === "Paket Servis").reduce((s, r) => s + (Number(r.amount) || 0), 0);
       const unclassifiedRev = monthRevs.filter(r => getRevenueSegment(r) === "Belirtilmemiş").reduce((s, r) => s + (Number(r.amount) || 0), 0);
+      const overallTicketStats = getTicketAverage(monthRevs);
+      const restaurantTicketStats = getTicketAverage(monthRevs, "Restoran Tarafı");
+      const deliveryTicketStats = getTicketAverage(monthRevs, "Paket Servis");
       const monthlyTickets = monthRevs.reduce((s, r) => s + (Number(r.ticketCount) || 0), 0);
       const restaurantTickets = monthRevs.filter(r => getRevenueSegment(r) === "Restoran Tarafı").reduce((s, r) => s + (Number(r.ticketCount) || 0), 0);
       const deliveryTickets = monthRevs.filter(r => getRevenueSegment(r) === "Paket Servis").reduce((s, r) => s + (Number(r.ticketCount) || 0), 0);
-      const averageTicket = monthlyTickets > 0 ? monthlyRev / monthlyTickets : 0;
-      const restaurantAverageTicket = restaurantTickets > 0 ? restaurantRev / restaurantTickets : 0;
-      const deliveryAverageTicket = deliveryTickets > 0 ? deliveryRev / deliveryTickets : 0;
+      const averageTicket = overallTicketStats.average;
+      const restaurantAverageTicket = restaurantTicketStats.average;
+      const deliveryAverageTicket = deliveryTicketStats.average;
       const netDiff = monthlyRev - monthlyExp;
       const [yStr, mStr] = reportMonth.split("-");
       const year = Number(yStr) || new Date().getFullYear();
@@ -362,8 +388,9 @@
         const total = rows.reduce((a, r) => a + (Number(r.amount) || 0), 0);
         const restaurant = rows.filter(r => getRevenueSegment(r) === "Restoran Tarafı").reduce((a, r) => a + (Number(r.amount) || 0), 0);
         const delivery = rows.filter(r => getRevenueSegment(r) === "Paket Servis").reduce((a, r) => a + (Number(r.amount) || 0), 0);
+        const ticketStats = getTicketAverage(rows);
         const tickets = rows.reduce((a, r) => a + (Number(r.ticketCount) || 0), 0);
-        monthTrend.push({ key, label: d.toLocaleDateString("tr-TR", { month: "short", year: "2-digit" }), total, restaurant, delivery, tickets, averageTicket: tickets ? total / tickets : 0 });
+        monthTrend.push({ key, label: d.toLocaleDateString("tr-TR", { month: "short", year: "2-digit" }), total, restaurant, delivery, tickets, averageTicket: ticketStats.average });
       }
 
       const upcomingPayments = [...state.scheduledPayments]
@@ -695,6 +722,9 @@
             const restaurant = rows.reduce((a,r) => a+r.restaurant, 0);
             const delivery = rows.reduce((a,r) => a+r.delivery, 0);
             const tickets = rows.reduce((a,r) => a+r.tickets, 0);
+            const ticketedRevenue = rows.filter(r => r.tickets > 0).reduce((a,r) => a+r.total, 0);
+            const ticketedCount = rows.filter(r => r.tickets > 0).reduce((a,r) => a+r.tickets, 0);
+            const rangeAverageTicket = ticketedCount > 0 ? ticketedRevenue / ticketedCount : 0;
             const rangeExpenses = state.expenses.filter(e => e.date >= rangeStart && e.date <= rangeEnd);
             const expenseTotal = rangeExpenses.reduce((a,e) => a + (Number(e.amount)||0), 0);
             const netTotal = total - expenseTotal;
@@ -704,7 +734,7 @@
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Paket Servis</div><b class="text-base text-blue-700">${fmtTL(delivery)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Gider</div><b class="text-base text-rose-700">${fmtTL(expenseTotal)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Gelir − Gider</div><b class="text-base ${netTotal >= 0 ? "text-emerald-700" : "text-rose-700"}">${fmtTL(netTotal)}</b></div>
-              <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Fiş / Fiş Başı</div><b class="text-base">${tickets.toLocaleString("tr-TR")} / ${tickets ? fmtTL(total/tickets) : "—"}</b></div>
+              <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Fiş / Fiş Başı</div><b class="text-base">${tickets.toLocaleString("tr-TR")} / ${ticketedCount ? fmtTL(rangeAverageTicket) : "—"}</b></div>
             </div>
             <div class="overflow-x-auto"><table class="w-full text-xs sm:text-sm text-left"><thead class="bg-slate-100 text-slate-600"><tr><th class="p-2">Tarih</th><th class="p-2 text-right">Restoran</th><th class="p-2 text-right">Paket Servis</th><th class="p-2 text-right">Toplam Ciro</th><th class="p-2 text-right">Fiş</th><th class="p-2 text-right">Fiş Başı</th></tr></thead><tbody class="divide-y divide-slate-100">${rows.map(r => `<tr><td class="p-2">${r.date}</td><td class="p-2 text-right">${fmtTL(r.restaurant)}</td><td class="p-2 text-right">${fmtTL(r.delivery)}</td><td class="p-2 text-right font-semibold">${fmtTL(r.total)}</td><td class="p-2 text-right">${r.tickets}</td><td class="p-2 text-right">${r.tickets ? fmtTL(r.average) : "—"}</td></tr>`).join("") || `<tr><td colspan="6" class="p-4 text-center text-slate-400">Bu tarih aralığında ciro kaydı yok.</td></tr>`}</tbody></table></div>`;
           })()}
