@@ -308,11 +308,34 @@
       const today = new Date();
       const elapsedDays = reportMonth < currentMonthKey ? lastDay
         : reportMonth === currentMonthKey ? Math.min(lastDay, today.getDate()) : 0;
-      const currentDailyAverage = elapsedDays > 0 ? monthlyRev / elapsedDays : 0;
-      const previousDailyAverage = prevMonthDays > 0 ? previousMonthRev / prevMonthDays : 0;
+      // Günlük ortalamada yalnızca o gün için en az bir ciro kaydı bulunan
+      // takvim günlerini say. Açılış öncesi veya veri girilmeyen günler ortalamayı düşürmesin.
+      const currentMonthRecordedDays = new Set(monthRevs.map(r => r.date).filter(Boolean)).size;
+      const previousMonthRecordedDays = new Set(prevMonthRevs.map(r => r.date).filter(Boolean)).size;
+      const currentDailyAverage = currentMonthRecordedDays > 0 ? monthlyRev / currentMonthRecordedDays : 0;
+      const previousDailyAverage = previousMonthRecordedDays > 0 ? previousMonthRev / previousMonthRecordedDays : 0;
       const blendedDailyAverage = (currentDailyAverage + previousDailyAverage) / 2;
-      const forecastAvailable = elapsedDays > 0 && monthRevs.length > 0 && prevMonthRevs.length > 0;
+      const forecastAvailable = elapsedDays > 0 && currentMonthRecordedDays > 0 && previousMonthRecordedDays > 0;
       const forecastMonthlyRevenue = forecastAvailable ? blendedDailyAverage * lastDay : 0;
+
+      // Haftalık kıyas: bu haftanın pazartesi-bugün arası ile önceki
+      // haftanın aynı gün sayısına denk gelen dönemi karşılaştırılır.
+      const weekToday = new Date();
+      weekToday.setHours(0, 0, 0, 0);
+      const currentWeekStartDate = new Date(weekToday);
+      currentWeekStartDate.setDate(weekToday.getDate() - ((weekToday.getDay() + 6) % 7));
+      const previousWeekStartDate = new Date(currentWeekStartDate);
+      previousWeekStartDate.setDate(previousWeekStartDate.getDate() - 7);
+      const toLocalISO = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+      const currentWeekStart = toLocalISO(currentWeekStartDate);
+      const currentWeekEnd = toLocalISO(weekToday);
+      const previousWeekStart = toLocalISO(previousWeekStartDate);
+      const previousWeekEndDate = new Date(weekToday);
+      previousWeekEndDate.setDate(previousWeekEndDate.getDate() - 7);
+      const previousWeekEnd = toLocalISO(previousWeekEndDate);
+      const currentWeekRev = state.revenues.filter(r => r.date >= currentWeekStart && r.date <= currentWeekEnd).reduce((a,r) => a + (Number(r.amount)||0), 0);
+      const previousWeekRev = state.revenues.filter(r => r.date >= previousWeekStart && r.date <= previousWeekEnd).reduce((a,r) => a + (Number(r.amount)||0), 0);
+      const weekChangePercent = previousWeekRev > 0 ? ((currentWeekRev - previousWeekRev) / previousWeekRev) * 100 : null;
 
       // Weeks of selected month (1..5)
       const weekBuckets = [
@@ -364,7 +387,7 @@
         });
       }
 
-      return { dailyRev, weeklyRev, monthlyRev, monthlyExp, netDiff, weekDays, monthExps, weekBuckets, upcomingPayments, restaurantRev, deliveryRev, unclassifiedRev, monthlyTickets, restaurantTickets, deliveryTickets, averageTicket, restaurantAverageTicket, deliveryAverageTicket, monthDays, monthTrend, prevMonthKey, previousMonthRev, prevMonthDays, lastDay, elapsedDays, currentDailyAverage, previousDailyAverage, blendedDailyAverage, forecastMonthlyRevenue, forecastAvailable };
+      return { dailyRev, weeklyRev, monthlyRev, monthlyExp, netDiff, weekDays, monthExps, weekBuckets, upcomingPayments, restaurantRev, deliveryRev, unclassifiedRev, monthlyTickets, restaurantTickets, deliveryTickets, averageTicket, restaurantAverageTicket, deliveryAverageTicket, monthDays, monthTrend, prevMonthKey, previousMonthRev, prevMonthDays, lastDay, elapsedDays, currentDailyAverage, previousDailyAverage, blendedDailyAverage, forecastMonthlyRevenue, forecastAvailable, currentMonthRecordedDays, previousMonthRecordedDays, currentWeekRev, previousWeekRev, weekChangePercent, currentWeekStart, currentWeekEnd, previousWeekStart, previousWeekEnd };
     }
 
     function computePartnerInvestments() {
@@ -609,11 +632,28 @@
           <div class="bg-white rounded-xl border border-slate-200 p-4 ring-1 ring-teal-100">
             <div class="text-xs font-semibold text-slate-500">AY SONU TAHMİNİ CİRO</div>
             <div class="text-2xl font-bold text-indigo-700 mt-1 tabular-nums">${rep.forecastAvailable ? fmtTL(rep.forecastMonthlyRevenue) : "Veri bekleniyor"}</div>
-            <div class="text-xs text-slate-500 mt-2">Gerçekleşen: <b>${fmtTL(rep.monthlyRev)}</b> · ${rep.elapsedDays}/${rep.lastDay} gün</div>
-            <div class="text-xs text-slate-500 mt-1">Günlük ort.: ${fmtTL(rep.currentDailyAverage)} · Önceki ay: ${fmtTL(rep.previousDailyAverage)}</div>
-            <div class="text-xs text-slate-400 mt-1">İki günlük ortalamanın ortalaması × ${rep.lastDay} gün</div>
+            <div class="text-xs text-slate-500 mt-2">Gerçekleşen: <b>${fmtTL(rep.monthlyRev)}</b> · ${rep.elapsedDays}/${rep.lastDay} takvim günü</div>
+            <div class="text-xs text-slate-500 mt-1">Günlük ort.: ${fmtTL(rep.currentDailyAverage)} (${rep.currentMonthRecordedDays} kayıtlı gün) · Önceki ay: ${fmtTL(rep.previousDailyAverage)} (${rep.previousMonthRecordedDays} kayıtlı gün)</div>
+            <div class="text-xs text-slate-400 mt-1">Veri girilmeyen günler hariç tutulur; iki ortalamanın ortalaması × ${rep.lastDay} gün</div>
           </div>
         </div>
+
+        <section class="bg-white rounded-xl border border-slate-200 p-4">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div class="text-xs font-semibold text-slate-500">HAFTALIK CİRO KARŞILAŞTIRMASI</div>
+              <div class="text-xs text-slate-500 mt-1">Bu hafta (${rep.currentWeekStart} – ${rep.currentWeekEnd}) · Önceki hafta aynı günlere göre (${rep.previousWeekStart} – ${rep.previousWeekEnd})</div>
+            </div>
+            <div class="text-right">
+              <div class="text-xl font-bold ${rep.weekChangePercent === null ? "text-slate-500" : rep.weekChangePercent >= 0 ? "text-emerald-700" : "text-rose-700"}">${rep.weekChangePercent === null ? "Karşılaştırma için veri yok" : `${rep.weekChangePercent > 0 ? "+" : ""}${rep.weekChangePercent.toLocaleString("tr-TR", {maximumFractionDigits:1})}%`}</div>
+              <div class="text-xs text-slate-500">${rep.weekChangePercent === null ? "Önceki dönemde ciro kaydı bulunmuyor" : rep.weekChangePercent >= 0 ? "Önceki döneme göre artış" : "Önceki döneme göre azalış"}</div>
+            </div>
+          </div>
+          <div class="grid grid-cols-2 gap-3 mt-3 text-sm">
+            <div class="bg-slate-50 rounded-lg p-3"><div class="text-xs text-slate-500">Bu hafta ciro</div><b>${fmtTL(rep.currentWeekRev)}</b></div>
+            <div class="bg-slate-50 rounded-lg p-3"><div class="text-xs text-slate-500">Önceki hafta aynı günler</div><b>${fmtTL(rep.previousWeekRev)}</b></div>
+          </div>
+        </section>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div class="bg-white rounded-xl border border-slate-200 p-4">
@@ -655,10 +695,15 @@
             const restaurant = rows.reduce((a,r) => a+r.restaurant, 0);
             const delivery = rows.reduce((a,r) => a+r.delivery, 0);
             const tickets = rows.reduce((a,r) => a+r.tickets, 0);
-            return `<div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+            const rangeExpenses = state.expenses.filter(e => e.date >= rangeStart && e.date <= rangeEnd);
+            const expenseTotal = rangeExpenses.reduce((a,e) => a + (Number(e.amount)||0), 0);
+            const netTotal = total - expenseTotal;
+            return `<div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2 text-xs">
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Ciro</div><b class="text-base">${fmtTL(total)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Restoran</div><b class="text-base text-teal-700">${fmtTL(restaurant)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Paket Servis</div><b class="text-base text-blue-700">${fmtTL(delivery)}</b></div>
+              <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Gider</div><b class="text-base text-rose-700">${fmtTL(expenseTotal)}</b></div>
+              <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Gelir − Gider</div><b class="text-base ${netTotal >= 0 ? "text-emerald-700" : "text-rose-700"}">${fmtTL(netTotal)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Fiş / Fiş Başı</div><b class="text-base">${tickets.toLocaleString("tr-TR")} / ${tickets ? fmtTL(total/tickets) : "—"}</b></div>
             </div>
             <div class="overflow-x-auto"><table class="w-full text-xs sm:text-sm text-left"><thead class="bg-slate-100 text-slate-600"><tr><th class="p-2">Tarih</th><th class="p-2 text-right">Restoran</th><th class="p-2 text-right">Paket Servis</th><th class="p-2 text-right">Toplam Ciro</th><th class="p-2 text-right">Fiş</th><th class="p-2 text-right">Fiş Başı</th></tr></thead><tbody class="divide-y divide-slate-100">${rows.map(r => `<tr><td class="p-2">${r.date}</td><td class="p-2 text-right">${fmtTL(r.restaurant)}</td><td class="p-2 text-right">${fmtTL(r.delivery)}</td><td class="p-2 text-right font-semibold">${fmtTL(r.total)}</td><td class="p-2 text-right">${r.tickets}</td><td class="p-2 text-right">${r.tickets ? fmtTL(r.average) : "—"}</td></tr>`).join("") || `<tr><td colspan="6" class="p-4 text-center text-slate-400">Bu tarih aralığında ciro kaydı yok.</td></tr>`}</tbody></table></div>`;
