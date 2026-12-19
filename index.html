@@ -60,6 +60,7 @@
         { id: "c3", date: offsetDate(-2), partner: "Ortak 1", type: "Kâr Ödemesi (-)", desc: "Şirket kâr ödemesi", amount: 30000 },
         { id: "c4", date: offsetDate(-2), partner: "Ortak 2", type: "Kâr Ödemesi (-)", desc: "Şirket kâr ödemesi", amount: 30000 },
       ],
+      deletedImportedExpenses: [],
       cloudConfig: {
         roomId: "sirket-odasi-01",
         firebaseJson: ""
@@ -125,6 +126,7 @@
         partners: source.partners || [],
         revenues: source.revenues || [],
         expenses: source.expenses || [],
+        deletedImportedExpenses: source.deletedImportedExpenses || [],
         scheduledPayments: source.scheduledPayments || [],
         capitalMovements: source.capitalMovements || [],
         updatedAt: new Date().toISOString()
@@ -137,6 +139,7 @@
         partners: Array.isArray(data.partners) && data.partners.length === 4 ? data.partners : state.partners,
         revenues: Array.isArray(data.revenues) ? data.revenues : [],
         expenses: Array.isArray(data.expenses) ? data.expenses : [],
+        deletedImportedExpenses: Array.isArray(data.deletedImportedExpenses) ? data.deletedImportedExpenses : [],
         scheduledPayments: Array.isArray(data.scheduledPayments) ? data.scheduledPayments : [],
         capitalMovements: Array.isArray(data.capitalMovements) ? data.capitalMovements : []
       };
@@ -219,12 +222,13 @@
               partners: latest.partners || state.partners,
               revenues: latest.revenues || [],
               expenses: latest.expenses || [],
+              deletedImportedExpenses: latest.deletedImportedExpenses || [],
               scheduledPayments: latest.scheduledPayments || [],
               capitalMovements: latest.capitalMovements || []
             };
             mutator(next);
             committedNext = next;
-            transaction.set(cloudRoomRef, cloudPayload(next));
+            transaction.set(cloudRoomRef, cloudPayload(next), {merge:true});
           });
           if (committedNext) state = committedNext;
           saveLocal();
@@ -249,8 +253,12 @@
       return p ? `${p.name} (${p.id})` : partnerId;
     }
 
+    const CAPITAL_SEGMENT = "Sermaye Ödemesi";
+    const isCapitalRevenue = r => r.segment === CAPITAL_SEGMENT;
+    const sumRevenue = rows => rows.reduce((a,r)=>a+(Number(r.amount)||0),0);
     function getRevenueSegment(r) {
-      if (r.segment === "Restoran Tarafı" || r.segment === "Paket Servis") return r.segment;
+      if (isCapitalRevenue(r)) return CAPITAL_SEGMENT;
+      if (["Restoran Tarafı","Paket Servis","Belirtilmemiş"].includes(r.segment)) return r.segment;
       const d = String(r.desc || "").toLocaleLowerCase("tr-TR");
       if (d.includes("paket servis") || d.includes("paket")) return "Paket Servis";
       if (d.includes("restoran tarafı") || d.includes("restoran")) return "Restoran Tarafı";
@@ -262,6 +270,7 @@
     function getTicketAverage(rows, segment = null) {
       const byDay = new Map();
       rows.forEach(r => {
+        if (isCapitalRevenue(r)) return;
         if (segment && getRevenueSegment(r) !== segment) return;
         const date = r.date || "";
         if (!date) return;
@@ -299,9 +308,12 @@
       }
       const weeklyRev = weekDays.reduce((s, x) => s + x.amt, 0);
 
-      const monthRevs = state.revenues.filter(r => (r.date || "").startsWith(reportMonth));
+      const monthIncome = state.revenues.filter(r => (r.date || "").startsWith(reportMonth));
+      const monthRevs = monthIncome.filter(r=>!isCapitalRevenue(r));
+      const monthlyCapital = sumRevenue(monthIncome.filter(isCapitalRevenue));
+      const monthlySales = sumRevenue(monthRevs);
       const monthExps = state.expenses.filter(e => (e.date || "").startsWith(reportMonth));
-      const monthlyRev = monthRevs.reduce((s, r) => s + (Number(r.amount) || 0), 0);
+      const monthlyRev = monthlySales + monthlyCapital;
       const monthlyExp = monthExps.reduce((s, e) => s + (Number(e.amount) || 0), 0);
       const restaurantRev = monthRevs.filter(r => getRevenueSegment(r) === "Restoran Tarafı").reduce((s, r) => s + (Number(r.amount) || 0), 0);
       const deliveryRev = monthRevs.filter(r => getRevenueSegment(r) === "Paket Servis").reduce((s, r) => s + (Number(r.amount) || 0), 0);
@@ -328,7 +340,7 @@
       const prevMonthNum = prevMonthDate.getMonth() + 1;
       const prevMonthKey = `${prevYear}-${String(prevMonthNum).padStart(2, "0")}`;
       const prevMonthDays = new Date(prevYear, prevMonthNum, 0).getDate();
-      const prevMonthRevs = state.revenues.filter(r => (r.date || "").startsWith(prevMonthKey));
+      const prevMonthRevs = state.revenues.filter(r => !isCapitalRevenue(r) && (r.date || "").startsWith(prevMonthKey));
       const previousMonthRev = prevMonthRevs.reduce((s, r) => s + (Number(r.amount) || 0), 0);
       const currentMonthKey = currentMonthStr();
       const today = new Date();
@@ -338,7 +350,7 @@
       // takvim günlerini say. Açılış öncesi veya veri girilmeyen günler ortalamayı düşürmesin.
       const currentMonthRecordedDays = new Set(monthRevs.map(r => r.date).filter(Boolean)).size;
       const previousMonthRecordedDays = new Set(prevMonthRevs.map(r => r.date).filter(Boolean)).size;
-      const currentDailyAverage = currentMonthRecordedDays > 0 ? monthlyRev / currentMonthRecordedDays : 0;
+      const currentDailyAverage = currentMonthRecordedDays > 0 ? monthlySales / currentMonthRecordedDays : 0;
       const previousDailyAverage = previousMonthRecordedDays > 0 ? previousMonthRev / previousMonthRecordedDays : 0;
       const blendedDailyAverage = (currentDailyAverage + previousDailyAverage) / 2;
       const forecastAvailable = elapsedDays > 0 && currentMonthRecordedDays > 0 && previousMonthRecordedDays > 0;
@@ -362,8 +374,8 @@
       const currentWeekEnd = toLocalISO(currentWeekEndDate);
       const previousWeekStart = toLocalISO(previousWeekStartDate);
       const previousWeekEnd = toLocalISO(previousWeekEndDate);
-      const currentWeekRev = completedWeekDays > 0 ? state.revenues.filter(r => r.date >= currentWeekStart && r.date <= currentWeekEnd).reduce((a,r) => a + (Number(r.amount)||0), 0) : 0;
-      const previousWeekRev = completedWeekDays > 0 ? state.revenues.filter(r => r.date >= previousWeekStart && r.date <= previousWeekEnd).reduce((a,r) => a + (Number(r.amount)||0), 0) : 0;
+      const currentWeekRev = completedWeekDays > 0 ? state.revenues.filter(r => !isCapitalRevenue(r) && r.date >= currentWeekStart && r.date <= currentWeekEnd).reduce((a,r) => a + (Number(r.amount)||0), 0) : 0;
+      const previousWeekRev = completedWeekDays > 0 ? state.revenues.filter(r => !isCapitalRevenue(r) && r.date >= previousWeekStart && r.date <= previousWeekEnd).reduce((a,r) => a + (Number(r.amount)||0), 0) : 0;
       const weekChangePercent = completedWeekDays > 0 && previousWeekRev > 0 ? ((currentWeekRev - previousWeekRev) / previousWeekRev) * 100 : null;
 
       // Weeks of selected month (1..5)
@@ -387,7 +399,7 @@
       for (let offset = 11; offset >= 0; offset--) {
         const d = new Date(year, monthIdx - offset, 1);
         const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-        const rows = state.revenues.filter(r => (r.date || "").startsWith(key));
+        const rows = state.revenues.filter(r => !isCapitalRevenue(r) && (r.date || "").startsWith(key));
         const total = rows.reduce((a, r) => a + (Number(r.amount) || 0), 0);
         const restaurant = rows.filter(r => getRevenueSegment(r) === "Restoran Tarafı").reduce((a, r) => a + (Number(r.amount) || 0), 0);
         const delivery = rows.filter(r => getRevenueSegment(r) === "Paket Servis").reduce((a, r) => a + (Number(r.amount) || 0), 0);
@@ -403,9 +415,11 @@
       for (let day = 1; day <= lastDay; day++) {
         const iso = `${reportMonth}-${String(day).padStart(2, "0")}`;
         const dayRows = monthRevs.filter(r => r.date === iso);
+        const capital = sumRevenue(monthIncome.filter(r=>isCapitalRevenue(r)&&r.date===iso));
+        const sales = sumRevenue(dayRows);
         monthDays.push({
           iso, label: String(day),
-          total: dayRows.reduce((a, r) => a + (Number(r.amount) || 0), 0),
+          total: sales+capital, sales, capital,
           restaurant: dayRows.filter(r => getRevenueSegment(r) === "Restoran Tarafı").reduce((a, r) => a + (Number(r.amount) || 0), 0),
           delivery: dayRows.filter(r => getRevenueSegment(r) === "Paket Servis").reduce((a, r) => a + (Number(r.amount) || 0), 0),
           tickets: dayRows.reduce((a, r) => a + (Number(r.ticketCount) || 0), 0),
@@ -417,7 +431,7 @@
         });
       }
 
-      return { dailyRev, weeklyRev, monthlyRev, monthlyExp, netDiff, weekDays, monthExps, weekBuckets, upcomingPayments, restaurantRev, deliveryRev, unclassifiedRev, monthlyTickets, restaurantTickets, deliveryTickets, averageTicket, restaurantAverageTicket, deliveryAverageTicket, monthDays, monthTrend, prevMonthKey, previousMonthRev, prevMonthDays, lastDay, elapsedDays, currentDailyAverage, previousDailyAverage, blendedDailyAverage, forecastMonthlyRevenue, forecastAvailable, currentMonthRecordedDays, previousMonthRecordedDays, currentWeekRev, previousWeekRev, weekChangePercent, currentWeekStart, currentWeekEnd, previousWeekStart, previousWeekEnd };
+      return { dailyRev, weeklyRev, monthlyRev, monthlySales, monthlyCapital, monthlyExp, netDiff, weekDays, monthExps, weekBuckets, upcomingPayments, restaurantRev, deliveryRev, unclassifiedRev, monthlyTickets, restaurantTickets, deliveryTickets, averageTicket, restaurantAverageTicket, deliveryAverageTicket, monthDays, monthTrend, prevMonthKey, previousMonthRev, prevMonthDays, lastDay, elapsedDays, currentDailyAverage, previousDailyAverage, blendedDailyAverage, forecastMonthlyRevenue, forecastAvailable, currentMonthRecordedDays, previousMonthRecordedDays, currentWeekRev, previousWeekRev, weekChangePercent, currentWeekStart, currentWeekEnd, previousWeekStart, previousWeekEnd };
     }
 
     function computePartnerInvestments() {
@@ -459,7 +473,7 @@
 
       if (c1) chartWeekly = new Chart(c1, {
         type: "bar",
-        data: { labels, datasets: [{ label: "Günlük Toplam Ciro (₺)", data: rows.map(r => r.total), backgroundColor: "#0f766e", borderRadius: 5 }] },
+        data: { labels, datasets: [{ label: "Günlük Toplam Gelir (₺)", data: rows.map(r => r.total), backgroundColor: "#0f766e", borderRadius: 5 }] },
         options: { responsive: true, maintainAspectRatio: false, plugins: { tooltip: tooltipMoney, legend: { display: false } }, scales: { y: moneyAxis } }
       });
 
@@ -475,7 +489,7 @@
         const weekRows = [...weeks.values()];
         chartMonthlyWeeks = new Chart(c2, {
           type: "bar",
-          data: { labels: weekRows.map(w => w.label), datasets: [{ label: "Haftalık Toplam Ciro (₺)", data: weekRows.map(w => w.total), backgroundColor: "#1e293b", borderRadius: 5 }] },
+          data: { labels: weekRows.map(w => w.label), datasets: [{ label: "Haftalık Toplam Gelir (₺)", data: weekRows.map(w => w.total), backgroundColor: "#1e293b", borderRadius: 5 }] },
           options: { responsive: true, maintainAspectRatio: false, plugins: { tooltip: tooltipMoney, legend: { display: false } }, scales: { y: moneyAxis } }
         });
       }
@@ -485,14 +499,14 @@
         data: { labels, datasets: [
           { label: "Restoran Tarafı (₺)", data: rows.map(r => r.restaurant), borderColor: "#0f766e", backgroundColor: "rgba(15,118,110,.10)", tension: .2 },
           { label: "Paket Servis (₺)", data: rows.map(r => r.delivery), borderColor: "#2563eb", backgroundColor: "rgba(37,99,235,.08)", tension: .2 },
-          { label: "Toplam Ciro (₺)", data: rows.map(r => r.total), borderColor: "#1e293b", borderDash: [5,4], tension: .2 }
+          { label: "Satış Cirosu (₺)", data: rows.map(r => r.sales), borderColor: "#1e293b", borderDash: [5,4], tension: .2 }
         ] },
         options: { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false }, plugins: { tooltip: tooltipMoney }, scales: { y: moneyAxis } }
       });
 
       if (c4) chartRevenueTrend = new Chart(c4, {
         type: "line",
-        data: { labels, datasets: [{ label: "Toplam Ciro (₺)", data: rows.map(r => r.total), borderColor: "#0f766e", backgroundColor: "rgba(15,118,110,.12)", fill: true, tension: .2, pointRadius: 2 }] },
+        data: { labels, datasets: [{ label: "Toplam Gelir (₺)", data: rows.map(r => r.total), borderColor: "#0f766e", backgroundColor: "rgba(15,118,110,.12)", fill: true, tension: .2, pointRadius: 2 }, { label: "Satış Cirosu (₺)", data: rows.map(r=>r.sales), borderColor: "#4f46e5", borderDash: [5,4], tension: .2, pointRadius: 2 }] },
         options: { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false }, plugins: { tooltip: tooltipMoney }, scales: { y: moneyAxis } }
       });
 
@@ -523,7 +537,9 @@
     }
 
     function csvCell(value) {
-      const text = String(value ?? "").replace(/"/g, '""');
+      const raw = String(value ?? "");
+      const safe = typeof value === "string" && /^[\s]*[=+@-]/.test(raw) ? "'" + raw : raw;
+      const text = safe.replace(/"/g, '""');
       return `"${text}"`;
     }
 
@@ -543,13 +559,13 @@
     function exportRevenueExcel() {
       const rows = [...state.revenues].sort((a,b) => (a.date || "").localeCompare(b.date || ""));
       downloadExcel("ciro_kayitlari", ["Tarih", "Ciro Türü", "Kanal", "Açıklama", "Fiş Adedi", "Giren Ortak", "Tutar (TL)"],
-        rows.map(r => [r.date, getRevenueSegment(r), r.channel || "", r.desc || "", Number(r.ticketCount) || 0, r.partner || "", Number(r.amount) || 0]));
+        rows.map(r => [r.date, getRevenueSegment(r), r.channel || "", r.desc || "", isCapitalRevenue(r)?0:Number(r.ticketCount) || 0, r.partner || "", Number(r.amount) || 0]));
     }
 
     function exportExpenseExcel() {
       const rows = [...state.expenses].sort((a,b) => (a.date || "").localeCompare(b.date || ""));
-      downloadExcel("gider_kayitlari", ["Tarih", "Kategori", "Açıklama", "Giren Ortak", "Tutar (TL)"],
-        rows.map(e => [e.date, e.category || "", e.desc || "", e.partner || "", Number(e.amount) || 0]));
+      downloadExcel("gider_kayitlari", ["Tarih", "Kategori", "Açıklama", "Giren Ortak", "Tutar (TL)", "Kaynak", "Ekstre Referansı"],
+        rows.map(e => [e.date, e.category || "", e.desc || "", e.partner || "", Number(e.amount) || 0, IMPORT_SOURCES[e.importSource] || "Manuel", e.importRef || ""]));
     }
 
     function getRangeReportRows() {
@@ -562,14 +578,16 @@
         cursor.setDate(cursor.getDate() + 1);
       }
       const result = dates.map(date => {
-        const day = state.revenues.filter(r => r.date === date);
+        const allDay = state.revenues.filter(r => r.date === date);
+        const day = allDay.filter(r=>!isCapitalRevenue(r));
+        const capital = sumRevenue(allDay.filter(isCapitalRevenue));
         const restaurant = day.filter(r => getRevenueSegment(r) === "Restoran Tarafı");
         const delivery = day.filter(r => getRevenueSegment(r) === "Paket Servis");
         const sum = arr => arr.reduce((a, r) => a + (Number(r.amount) || 0), 0);
         const tickets = arr => arr.reduce((a, r) => a + (Number(r.ticketCount) || 0), 0);
-        const restAmount = sum(restaurant), packAmount = sum(delivery), total = sum(day);
+        const restAmount = sum(restaurant), packAmount = sum(delivery), sales = sum(day), total = sales+capital;
         const restTickets = tickets(restaurant), packTickets = tickets(delivery), totalTickets = tickets(day);
-        return { date, restaurant: restAmount, delivery: packAmount, total, restTickets, packTickets, tickets: totalTickets, average: totalTickets ? total / totalTickets : 0 };
+        return { date, restaurant: restAmount, delivery: packAmount, sales, capital, total, restTickets, packTickets, tickets: totalTickets, average: totalTickets ? sales / totalTickets : 0 };
       });
       return result;
     }
@@ -577,8 +595,8 @@
     function exportReportExcel() {
       const rows = getRangeReportRows();
       downloadExcel(`ciro_raporu_${rangeStart}_${rangeEnd}`,
-        ["Tarih", "Restoran Cirosu (TL)", "Paket Servis Cirosu (TL)", "Toplam Ciro (TL)", "Restoran Fiş", "Paket Servis Fiş", "Toplam Fiş", "Fiş Başı Ortalama (TL)"],
-        rows.map(r => [r.date, r.restaurant, r.delivery, r.total, r.restTickets, r.packTickets, r.tickets, r.average]));
+        ["Tarih", "Restoran Cirosu (TL)", "Paket Servis Cirosu (TL)", "Satış Cirosu (TL)", "Sermaye Ödemesi (TL)", "Toplam Gelir (TL)", "Restoran Fiş", "Paket Servis Fiş", "Toplam Fiş", "Fiş Başı Ortalama (TL)"],
+        rows.map(r => [r.date, r.restaurant, r.delivery, r.sales, r.capital, r.total, r.restTickets, r.packTickets, r.tickets, r.average]));
     }
 
     function render() {
@@ -645,9 +663,11 @@
 
         <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
           <div class="bg-white rounded-xl border border-slate-200 p-4">
-            <div class="text-xs font-semibold text-slate-500">TOPLAM GELİR (${reportMonth})</div>
+            <div class="text-xs font-semibold text-slate-500">TOPLAM GELİR · CİRO + SERMAYE (${reportMonth})</div>
             <div class="text-2xl font-bold text-teal-700 mt-1 tabular-nums">${fmtTL(rep.monthlyRev)}</div>
-            <div class="text-xs text-slate-500 mt-2">Günlük: <b>${fmtTL(rep.dailyRev)}</b> • Son 7 Gün: <b>${fmtTL(rep.weeklyRev)}</b></div>
+            <div class="text-xs text-slate-600 mt-2">Satış cirosu: <b>${fmtTL(rep.monthlySales)}</b></div>
+            <div class="text-xs text-indigo-700 mt-1">Sermaye ödemeleri: <b>${fmtTL(rep.monthlyCapital)}</b></div>
+            <div class="text-xs text-slate-500 mt-1">Günlük gelir: <b>${fmtTL(rep.dailyRev)}</b> • Son 7 Gün: <b>${fmtTL(rep.weeklyRev)}</b></div>
           </div>
           <div class="bg-white rounded-xl border border-slate-200 p-4">
             <div class="text-xs font-semibold text-slate-500">TOPLAM GİDER (${reportMonth})</div>
@@ -655,23 +675,24 @@
             <div class="text-xs text-slate-500 mt-2">Seçili ay gider kayıtları toplamı</div>
           </div>
           <div class="bg-white rounded-xl border border-slate-200 p-4">
-            <div class="text-xs font-semibold text-slate-500">ARADAKİ FARK (NET)</div>
+            <div class="text-xs font-semibold text-slate-500">ARADAKİ FARK (SERMAYE DAHİL)</div>
             <div class="text-2xl font-bold mt-1 tabular-nums ${rep.netDiff >= 0 ? "text-emerald-700" : "text-red-700"}">${fmtTL(rep.netDiff)}</div>
-            <div class="text-xs text-slate-500 mt-2">Toplam Gelir − Toplam Gider</div>
+            <div class="text-xs text-slate-500 mt-2">Toplam Gelir − Toplam Gider · Kâr değildir</div>
+            <div class="text-xs text-slate-500 mt-1">Sermaye hariç fark: <b>${fmtTL(rep.monthlySales-rep.monthlyExp)}</b></div>
           </div>
           <div class="bg-white rounded-xl border border-slate-200 p-4 ring-1 ring-teal-100">
             <div class="text-xs font-semibold text-slate-500">AY SONU TAHMİNİ CİRO</div>
             <div class="text-2xl font-bold text-indigo-700 mt-1 tabular-nums">${rep.forecastAvailable ? fmtTL(rep.forecastMonthlyRevenue) : "Veri bekleniyor"}</div>
-            <div class="text-xs text-slate-500 mt-2">Gerçekleşen: <b>${fmtTL(rep.monthlyRev)}</b> · ${rep.elapsedDays}/${rep.lastDay} takvim günü</div>
+            <div class="text-xs text-slate-500 mt-2">Gerçekleşen satış cirosu: <b>${fmtTL(rep.monthlySales)}</b> · ${rep.elapsedDays}/${rep.lastDay} takvim günü</div>
             <div class="text-xs text-slate-500 mt-1">Günlük ort.: ${fmtTL(rep.currentDailyAverage)} (${rep.currentMonthRecordedDays} kayıtlı gün) · Önceki ay: ${fmtTL(rep.previousDailyAverage)} (${rep.previousMonthRecordedDays} kayıtlı gün)</div>
-            <div class="text-xs text-slate-400 mt-1">Veri girilmeyen günler hariç tutulur; iki ortalamanın ortalaması × ${rep.lastDay} gün</div>
+            <div class="text-xs text-slate-400 mt-1">Sermaye ve satış verisi girilmeyen günler hariç; iki ortalamanın ortalaması × ${rep.lastDay} gün</div>
           </div>
         </div>
 
         <section class="bg-white rounded-xl border border-slate-200 p-4">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <div class="text-xs font-semibold text-slate-500">HAFTALIK CİRO KARŞILAŞTIRMASI</div>
+              <div class="text-xs font-semibold text-slate-500">HAFTALIK SATIŞ CİROSU KARŞILAŞTIRMASI</div>
               <div class="text-xs text-slate-500 mt-1">Bu hafta (düne kadar: ${rep.currentWeekStart} – ${rep.currentWeekEnd}) · Önceki haftanın aynı günleri (${rep.previousWeekStart} – ${rep.previousWeekEnd})</div>
             </div>
             <div class="text-right">
@@ -711,7 +732,7 @@
           <div class="flex flex-wrap items-end justify-between gap-3">
             <div>
               <h2 class="text-sm font-bold text-slate-800">Tarih Aralığına Göre Ciro Raporu</h2>
-              <p class="text-xs text-slate-500">Başlangıç ve bitiş tarihini seçerek her günün restoran, paket servis ve toplam cirosunu inceleyin.</p>
+              <p class="text-xs text-slate-500">Başlangıç ve bitiş tarihini seçerek her günün satış cirosunu, sermaye ödemesini ve toplam gelirini inceleyin.</p>
             </div>
             <button id="exportReportBtn" type="button" class="bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-3 py-2 text-xs font-semibold">Excel'e Aktar</button>
           </div>
@@ -722,37 +743,40 @@
           ${(() => {
             const rows = getRangeReportRows();
             const total = rows.reduce((a,r) => a+r.total, 0);
+            const sales=rows.reduce((a,r)=>a+r.sales,0), capital=rows.reduce((a,r)=>a+r.capital,0);
             const restaurant = rows.reduce((a,r) => a+r.restaurant, 0);
             const delivery = rows.reduce((a,r) => a+r.delivery, 0);
             const tickets = rows.reduce((a,r) => a+r.tickets, 0);
-            const ticketedRevenue = rows.filter(r => r.tickets > 0).reduce((a,r) => a+r.total, 0);
+            const ticketedRevenue = rows.filter(r => r.tickets > 0).reduce((a,r) => a+r.sales, 0);
             const ticketedCount = rows.filter(r => r.tickets > 0).reduce((a,r) => a+r.tickets, 0);
             const rangeAverageTicket = ticketedCount > 0 ? ticketedRevenue / ticketedCount : 0;
             const rangeExpenses = state.expenses.filter(e => e.date >= rangeStart && e.date <= rangeEnd);
             const expenseTotal = rangeExpenses.reduce((a,e) => a + (Number(e.amount)||0), 0);
             const netTotal = total - expenseTotal;
-            return `<div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2 text-xs">
-              <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Ciro</div><b class="text-base">${fmtTL(total)}</b></div>
+            return `<div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              <div class="bg-teal-50 rounded-lg p-3"><div class="text-slate-600">Toplam Gelir (Ciro + Sermaye)</div><b class="text-base">${fmtTL(total)}</b></div>
+              <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Satış Cirosu</div><b class="text-base">${fmtTL(sales)}</b></div>
+              <div class="bg-indigo-50 rounded-lg p-3"><div class="text-indigo-700">Sermaye Ödemeleri</div><b class="text-base">${fmtTL(capital)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Restoran</div><b class="text-base text-teal-700">${fmtTL(restaurant)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Paket Servis</div><b class="text-base text-blue-700">${fmtTL(delivery)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Gider</div><b class="text-base text-rose-700">${fmtTL(expenseTotal)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Gelir − Gider</div><b class="text-base ${netTotal >= 0 ? "text-emerald-700" : "text-rose-700"}">${fmtTL(netTotal)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Fiş / Fiş Başı</div><b class="text-base">${tickets.toLocaleString("tr-TR")} / ${ticketedCount ? fmtTL(rangeAverageTicket) : "—"}</b></div>
             </div>
-            <div class="overflow-x-auto"><table class="w-full text-xs sm:text-sm text-left"><thead class="bg-slate-100 text-slate-600"><tr><th class="p-2">Tarih</th><th class="p-2 text-right">Restoran</th><th class="p-2 text-right">Paket Servis</th><th class="p-2 text-right">Toplam Ciro</th><th class="p-2 text-right">Fiş</th><th class="p-2 text-right">Fiş Başı</th></tr></thead><tbody class="divide-y divide-slate-100">${rows.map(r => `<tr><td class="p-2">${r.date}</td><td class="p-2 text-right">${fmtTL(r.restaurant)}</td><td class="p-2 text-right">${fmtTL(r.delivery)}</td><td class="p-2 text-right font-semibold">${fmtTL(r.total)}</td><td class="p-2 text-right">${r.tickets}</td><td class="p-2 text-right">${r.tickets ? fmtTL(r.average) : "—"}</td></tr>`).join("") || `<tr><td colspan="6" class="p-4 text-center text-slate-400">Bu tarih aralığında ciro kaydı yok.</td></tr>`}</tbody></table></div>`;
+            <div class="overflow-x-auto"><table class="w-full text-xs sm:text-sm text-left"><thead class="bg-slate-100 text-slate-600"><tr><th class="p-2">Tarih</th><th class="p-2 text-right">Restoran</th><th class="p-2 text-right">Paket Servis</th><th class="p-2 text-right">Satış Cirosu</th><th class="p-2 text-right">Sermaye</th><th class="p-2 text-right">Toplam Gelir</th><th class="p-2 text-right">Fiş</th><th class="p-2 text-right">Fiş Başı</th></tr></thead><tbody class="divide-y divide-slate-100">${rows.map(r => `<tr><td class="p-2">${r.date}</td><td class="p-2 text-right">${fmtTL(r.restaurant)}</td><td class="p-2 text-right">${fmtTL(r.delivery)}</td><td class="p-2 text-right">${fmtTL(r.sales)}</td><td class="p-2 text-right text-indigo-700">${fmtTL(r.capital)}</td><td class="p-2 text-right font-semibold">${fmtTL(r.total)}</td><td class="p-2 text-right">${r.tickets}</td><td class="p-2 text-right">${r.tickets ? fmtTL(r.average) : "—"}</td></tr>`).join("") || `<tr><td colspan="8" class="p-4 text-center text-slate-400">Bu tarih aralığında gelir kaydı yok.</td></tr>`}</tbody></table></div>`;
           })()}
         </section>
 
         <div class="bg-white rounded-xl border border-slate-200 p-4">
-          <h2 class="text-sm font-bold text-slate-800 mb-1">Seçili Tarih Aralığında Günlük Toplam Ciro</h2>
-          <p class="text-xs text-slate-500 mb-3">Başlangıç ve bitiş tarihine göre günlük ciro değişimi</p>
+          <h2 class="text-sm font-bold text-slate-800 mb-1">Seçili Tarih Aralığında Günlük Toplam Gelir</h2>
+          <p class="text-xs text-slate-500 mb-3">Satış cirosu ve sermaye dahil toplam gelir karşılaştırması</p>
           <div class="h-64"><canvas id="chartRevenueTrend"></canvas></div>
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div class="bg-white rounded-xl border border-slate-200 p-4">
             <h2 class="text-sm font-bold text-slate-800 mb-1">Seçili Tarih Aralığında Fiş Başı Ortalama</h2>
-            <p class="text-xs text-slate-500 mb-3">Her günün toplam cirosu / o gün girilen fiş adedi</p>
+            <p class="text-xs text-slate-500 mb-3">Her günün satış cirosu / o gün girilen fiş adedi (sermaye hariç)</p>
             <div class="h-64"><canvas id="chartTicketTrend"></canvas></div>
           </div>
           <div class="bg-white rounded-xl border border-slate-200 p-4">
@@ -774,12 +798,12 @@
         </div>
 
         <div class="bg-white rounded-xl border border-slate-200 p-4">
-          <h2 class="text-sm font-bold text-slate-800 mb-3">Günlük Ciro ve Fiş Detayı (${rangeStart} – ${rangeEnd})</h2>
+          <h2 class="text-sm font-bold text-slate-800 mb-3">Aylık Günlük Gelir ve Fiş Detayı (${reportMonth})</h2>
           <div class="overflow-x-auto">
             <table class="w-full text-xs sm:text-sm text-left">
-              <thead class="bg-slate-100 text-slate-600"><tr><th class="p-2">Tarih</th><th class="p-2 text-right">Restoran</th><th class="p-2 text-right">Paket Servis</th><th class="p-2 text-right">Toplam</th><th class="p-2 text-right">Fiş</th><th class="p-2 text-right">Fiş Başı</th></tr></thead>
+              <thead class="bg-slate-100 text-slate-600"><tr><th class="p-2">Tarih</th><th class="p-2 text-right">Restoran</th><th class="p-2 text-right">Paket Servis</th><th class="p-2 text-right">Satış Cirosu</th><th class="p-2 text-right">Sermaye</th><th class="p-2 text-right">Toplam Gelir</th><th class="p-2 text-right">Fiş</th><th class="p-2 text-right">Fiş Başı</th></tr></thead>
               <tbody class="divide-y divide-slate-100">
-                ${rep.monthDays.filter(d => d.total || d.tickets).map(d => `<tr><td class="p-2">${d.iso}</td><td class="p-2 text-right">${fmtTL(d.restaurant)}</td><td class="p-2 text-right">${fmtTL(d.delivery)}</td><td class="p-2 text-right font-semibold">${fmtTL(d.total)}</td><td class="p-2 text-right">${d.tickets}</td><td class="p-2 text-right">${d.tickets ? fmtTL(d.total / d.tickets) : "—"}</td></tr>`).join("") || `<tr><td colspan="6" class="p-4 text-center text-slate-400">Bu ay için günlük kayıt yok.</td></tr>`}
+                ${rep.monthDays.filter(d => d.total || d.tickets).map(d => `<tr><td class="p-2">${d.iso}</td><td class="p-2 text-right">${fmtTL(d.restaurant)}</td><td class="p-2 text-right">${fmtTL(d.delivery)}</td><td class="p-2 text-right">${fmtTL(d.sales)}</td><td class="p-2 text-right text-indigo-700">${fmtTL(d.capital)}</td><td class="p-2 text-right font-semibold">${fmtTL(d.total)}</td><td class="p-2 text-right">${d.tickets}</td><td class="p-2 text-right">${d.tickets ? fmtTL(d.averageTicket) : "—"}</td></tr>`).join("") || `<tr><td colspan="8" class="p-4 text-center text-slate-400">Bu ay için günlük kayıt yok.</td></tr>`}
               </tbody>
             </table>
           </div>
@@ -787,11 +811,11 @@
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div class="bg-white rounded-xl border border-slate-200 p-4">
-            <h2 class="text-sm font-bold text-slate-800 mb-3">Seçili Tarih Aralığında Günlük Ciro</h2>
+            <h2 class="text-sm font-bold text-slate-800 mb-3">Seçili Tarih Aralığında Günlük Toplam Gelir</h2>
             <div class="h-60"><canvas id="chartWeeklyDaily"></canvas></div>
           </div>
           <div class="bg-white rounded-xl border border-slate-200 p-4">
-            <h2 class="text-sm font-bold text-slate-800 mb-3">Seçili Tarih Aralığında Haftalık Ciro</h2>
+            <h2 class="text-sm font-bold text-slate-800 mb-3">Seçili Tarih Aralığında Haftalık Toplam Gelir</h2>
             <div class="h-60"><canvas id="chartMonthWeeks"></canvas></div>
           </div>
         </div>
@@ -812,9 +836,9 @@
                 <tbody class="divide-y divide-slate-100">
                   ${rep.monthExps.length ? rep.monthExps.map(e => `
                     <tr>
-                      <td class="p-2 whitespace-nowrap">${e.date}</td>
-                      <td class="p-2"><b>${e.category}</b> — ${e.desc || ""}</td>
-                      <td class="p-2 whitespace-nowrap">${e.partner}</td>
+                      <td class="p-2 whitespace-nowrap">${esc(e.date)}</td>
+                      <td class="p-2"><b>${esc(e.category)}</b> — ${esc(e.desc || "")}</td>
+                      <td class="p-2 whitespace-nowrap">${esc(e.partner)}</td>
                       <td class="p-2 text-right font-semibold text-rose-700 tabular-nums">${fmtTL(e.amount)}</td>
                     </tr>
                   `).join("") : `<tr><td colspan="4" class="p-4 text-center text-slate-400">Bu ayda gider kaydı yok.</td></tr>`}
@@ -850,6 +874,155 @@
           </div>
         </div>
       `;
+    }
+
+    let revenueEditSession = null;
+    let revenueEditBusy = false;
+    let revenueEditNotice = "";
+    const revenueFields = ["date","segment","channel","desc","ticketCount","amount","partner"];
+    function beginRevenueEdit(id){
+      const r=state.revenues.find(x=>x.id===id);
+      if(!r)return;
+      revenueEditNotice="";
+      revenueEditSession={id,scope:roomScope(),original:structuredClone(r),draft:{
+        date:r.date||todayStr(),segment:getRevenueSegment(r),channel:r.channel||"",desc:r.desc||"",
+        ticketCount:r.ticketCount==null?"":String(r.ticketCount),amount:String(r.amount??""),partner:r.partner||activePartner
+      }};
+    }
+    function revenueSelectOptions(values,current){
+      return [...new Set([current,...values])].map(v=>`<option value="${esc(v)}" ${v===current?"selected":""}>${esc(v||"Belirtilmemiş")}</option>`).join("");
+    }
+    function renderRevenueEdit(){
+      if(!revenueEditSession)return revenueEditNotice?`<div role="status" class="rounded-lg bg-teal-50 border border-teal-200 p-3 text-sm text-teal-800">${esc(revenueEditNotice)}</div>`:"";
+      const {draft:d,original:r}=revenueEditSession;
+      const capital=isCapitalRevenue(r);
+      const disabled=revenueEditBusy?"disabled":"";
+      const inputClass="block w-full border border-slate-300 rounded-lg p-2 text-sm bg-white";
+      return `<form id="revenueEditForm" class="bg-slate-50 border border-teal-300 rounded-xl p-4 space-y-3">
+      <h2 class="font-bold text-teal-900">${capital?"Sermaye ödemesini düzenle":"Ciro kaydını düzenle"}</h2>
+      <p class="text-xs text-slate-600">Mevcut kayıt: ${esc(r.date)} · ${fmtTL(r.amount)} · ${esc(r.partner||"-")}</p>
+      <fieldset class="grid grid-cols-1 sm:grid-cols-3 gap-3" ${disabled}>
+       <label class="text-xs font-semibold text-slate-600">Tarih<input name="date" type="date" required value="${esc(d.date)}" class="${inputClass}"></label>
+       ${capital?`<label class="text-xs font-semibold text-slate-600">Ödemeyi Yapan Ortak<select name="partner" required class="${inputClass}">${state.partners.map(p=>`<option value="${esc(p.id)}" ${p.id===d.partner?"selected":""}>${esc(p.name||p.id)}</option>`).join("")}</select></label>`:`<label class="text-xs font-semibold text-slate-600">Ciro Türü<select name="segment" required class="${inputClass}">${revenueSelectOptions(["Restoran Tarafı","Paket Servis","Belirtilmemiş"],d.segment)}</select></label>`}
+       <label class="text-xs font-semibold text-slate-600">Kanal<select name="channel" class="${inputClass}">${revenueSelectOptions(capital?["Havale / EFT","Nakit","Diğer"]:["Kredi Kartı / POS","Nakit","Online Sipariş","Havale / EFT"],d.channel)}</select></label>
+       ${capital?"":`<label class="text-xs font-semibold text-slate-600">Fiş Adedi<input name="ticketCount" type="number" min="0" step="1" value="${esc(d.ticketCount)}" placeholder="Bilinmiyorsa boş bırakın" class="${inputClass}"></label>`}
+       <label class="text-xs font-semibold text-slate-600">${capital?"Sermaye Tutarı":"Ciro Tutarı"} (₺)<input name="amount" type="number" required min="${capital?"0.01":"0"}" step="0.01" value="${esc(d.amount)}" class="${inputClass}"></label>
+       <label class="text-xs font-semibold text-slate-600">Açıklama / Not<input name="desc" type="text" value="${esc(d.desc)}" class="${inputClass}"></label>
+      </fieldset>
+      ${revenueEditNotice?`<p role="status" class="text-sm text-rose-700">${esc(revenueEditNotice)}</p>`:""}
+      <div class="flex flex-wrap gap-2"><button type="submit" ${disabled} class="bg-teal-700 text-white rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-50">${revenueEditBusy?"Kaydediliyor…":"Değişiklikleri kaydet"}</button><button type="button" id="cancelRevenueEdit" ${disabled} class="border rounded-lg px-3 py-2 text-sm">Vazgeç</button></div></form>`;
+    }
+    function revenueEditValues(d){
+      const date=importDate(d.date),amount=Number(d.amount),tickets=d.ticketCount===""?0:Number(d.ticketCount);
+      if(!date||date!==d.date)throw Error("Geçerli bir tarih girin.");
+      if(String(d.amount).trim()===""||!Number.isFinite(amount)||amount<0||!Number.isSafeInteger(Math.round(amount*100)))throw Error("Ciro tutarı sıfır veya pozitif bir sayı olmalı.");
+      if(!Number.isSafeInteger(tickets)||tickets<0)throw Error("Fiş adedi sıfır veya pozitif tam sayı olmalı.");
+      if(!["Restoran Tarafı","Paket Servis","Belirtilmemiş"].includes(d.segment))throw Error("Ciro türünü seçin.");
+      return {date,segment:d.segment,channel:String(d.channel||""),desc:String(d.desc||""),ticketCount:tickets,amount:Math.round(amount*100)/100};
+    }
+    async function saveRevenueEdit(session,values){
+      if(revenueEditBusy)throw Error("Ciro kaydı halen kaydediliyor.");
+      if(session.scope!==roomScope())throw Error("Bulut odası değişti. Kaydı yeniden açın.");
+      const change=rows=>{
+        const index=rows.findIndex(r=>r.id===session.id);
+        if(index<0)throw Error("Bu ciro kaydı artık bulunmuyor.");
+        const current=rows[index];
+        if(revenueFields.some(k=>current[k]!==session.original[k]))throw Error("Kayıt başka bir işlemle değiştirilmiş. Güncel kaydı yeniden açın.");
+        const next=[...rows];next[index]={...current,...values};return next;
+      };
+      return writeRevenueRows(change);
+    }
+    async function writeRevenueRows(change){
+      if(revenueEditBusy)throw Error("Bir kayıt halen kaydediliyor.");
+      revenueEditBusy=true;
+      try{
+        if((state.cloudConfig?.firebaseJson||"").trim()){
+          if(cloudConnecting||!cloudDb||!cloudRoomRef||!cloudAuth?.currentUser)throw Error("Bulut bağlantısı hazır değil. Bağlandıktan sonra yeniden deneyin.");
+          const sdk=window.__FIREBASE_SDK__,ref=cloudRoomRef,db=cloudDb;
+          let committed=null;
+          await sdk.runTransaction(db,async tx=>{
+            const snap=await tx.get(ref);
+            if(!snap.exists())throw Error("Bulut odası bulunamadı.");
+            const latest=snap.data(),revenues=change(Array.isArray(latest.revenues)?latest.revenues:[]);
+            committed={...latest,revenues};
+            tx.set(ref,{revenues,updatedAt:new Date().toISOString()},{merge:true});
+          });
+          if(cloudRoomRef===ref&&committed)applyCloudData(committed);
+        }else{
+          const next={...state,revenues:change(state.revenues)};
+          localStorage.setItem(STORAGE_KEY,JSON.stringify(next));state=next;
+        }
+      }finally{revenueEditBusy=false;}
+    }
+    function bindRevenueEditEvents(){
+      document.querySelectorAll("[data-edit-rev]").forEach(btn=>btn.addEventListener("click",()=>{
+        if(revenueEditBusy)return;
+        beginRevenueEdit(btn.dataset.editRev);render();
+        document.getElementById("revenueEditForm")?.scrollIntoView({behavior:"smooth",block:"center"});
+      }));
+      const form=document.getElementById("revenueEditForm");
+      const sync=e=>{if(revenueEditSession&&Object.hasOwn(revenueEditSession.draft,e.target.name))revenueEditSession.draft[e.target.name]=e.target.value;};
+      form?.addEventListener("input",sync);form?.addEventListener("change",sync);
+      document.getElementById("cancelRevenueEdit")?.addEventListener("click",()=>{if(!revenueEditBusy){revenueEditSession=null;revenueEditNotice="";render();}});
+      form?.addEventListener("submit",async e=>{
+        e.preventDefault();if(!revenueEditSession||revenueEditBusy)return;
+        const session=revenueEditSession;
+        // FormData also covers browser autofill without an input event.
+        Object.assign(session.draft,Object.fromEntries(new FormData(form)));
+        try{
+          const values=isCapitalRevenue(session.original)?capitalEntryValues(session.draft):revenueEditValues(session.draft);
+          const saving=saveRevenueEdit(session,values);
+          render();
+          await saving;
+          revenueEditSession=null;revenueEditNotice=(isCapitalRevenue(session.original)?"Sermaye ödemesi":"Ciro kaydı")+" güncellendi. Raporlar yeni değerlerle hesaplanacak.";
+        }catch(err){revenueEditNotice="Ciro kaydedilemedi: "+err.message;}
+        finally{render();}
+      });
+    }
+
+    let capitalDraft=null,capitalNotice="",capitalError=false;
+    function capitalEntryValues(d){
+      const date=importDate(d.date), amount=Number(d.amount);
+      if(!date||date!==d.date)throw Error("Geçerli bir sermaye ödeme tarihi girin.");
+      if(!String(d.amount??"").trim()||!Number.isFinite(amount)||Math.round(amount*100)<1||!Number.isSafeInteger(Math.round(amount*100)))throw Error("Sermaye tutarı sıfırdan büyük olmalı.");
+      if(!state.partners.some(p=>p.id===d.partner))throw Error("Ödemeyi yapan ortağı seçin.");
+      return {date,segment:CAPITAL_SEGMENT,channel:String(d.channel||"Havale / EFT"),desc:String(d.desc||""),ticketCount:0,partner:d.partner,amount:Math.round(amount*100)/100};
+    }
+    async function addCapitalRevenue(values,scope=roomScope()){
+      if(scope!==roomScope())throw Error("Bulut odası değişti. Ödeme bilgilerini yeniden girin.");
+      const id="cap_"+(globalThis.crypto?.randomUUID?.()||Date.now()+"_"+Math.random().toString(36).slice(2));
+      await writeRevenueRows(rows=>rows.some(r=>r.id===id)?rows:[...rows,{...values,id}]);
+    }
+    function renderCapitalEntry(){
+      const d=capitalDraft||{date:todayStr(),partner:activePartner,channel:"Havale / EFT",desc:"",amount:""};
+      const field="block w-full border border-slate-300 rounded-lg px-2.5 py-2 text-sm bg-white";
+      return `<form id="capitalRevenueForm" class="bg-indigo-50 border border-indigo-200 rounded-xl p-4 space-y-3">
+        <div><h2 class="font-bold text-indigo-900">Sermaye Ödemesi Girişi</h2><p class="text-xs text-slate-600 mt-1">Ortak tarafından yapılan sermaye ödemesi toplam gelire eklenir; satış cirosu, fiş adedi, fiş başı ortalama ve ciro tahmininden ayrı tutulur. Yatırım & Kâr bölümündeki kayıtlar otomatik değiştirilmez.</p></div>
+        <fieldset class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3" ${revenueEditBusy?"disabled":""}>
+          <label class="text-xs font-semibold text-slate-600">Tarih<input name="date" type="date" required class="${field}" value="${esc(d.date)}"></label>
+          <label class="text-xs font-semibold text-slate-600">Ödemeyi Yapan Ortak<select name="partner" required class="${field}">${state.partners.map(p=>`<option value="${esc(p.id)}" ${p.id===d.partner?"selected":""}>${esc(p.name||p.id)}</option>`).join("")}</select></label>
+          <label class="text-xs font-semibold text-slate-600">Kanal<select name="channel" class="${field}">${revenueSelectOptions(["Havale / EFT","Nakit","Diğer"],d.channel)}</select></label>
+          <label class="text-xs font-semibold text-slate-600">Sermaye Tutarı (₺)<input name="amount" type="number" min="0.01" step="0.01" required placeholder="0,00" value="${esc(d.amount)}" class="${field}"></label>
+          <label class="text-xs font-semibold text-slate-600">Açıklama / Not<input name="desc" type="text" value="${esc(d.desc)}" placeholder="İsteğe bağlı" class="${field}"></label>
+        </fieldset>
+        ${capitalNotice?`<p role="status" class="text-sm ${capitalError?"text-rose-700":"text-teal-700"}">${esc(capitalNotice)}</p>`:""}
+        <button type="submit" ${revenueEditBusy?"disabled":""} class="bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 text-white font-semibold rounded-lg px-4 py-2 text-sm">Sermaye Ödemesini Ekle</button>
+      </form>`;
+    }
+    function bindCapitalEntry(){
+      const form=document.getElementById("capitalRevenueForm");
+      const capture=()=>capitalDraft=Object.fromEntries(new FormData(form));
+      form?.addEventListener("input",capture);form?.addEventListener("change",capture);
+      form?.addEventListener("submit",async e=>{
+        e.preventDefault();if(revenueEditBusy)return;
+        capture();capitalNotice="";capitalError=false;
+        try{
+          const values=capitalEntryValues(capitalDraft);
+          const saving=addCapitalRevenue(values);render();await saving;
+          capitalDraft=null;capitalNotice="Sermaye ödemesi kaydedildi.";
+        }catch(err){capitalError=true;capitalNotice="Sermaye ödemesi kaydedilemedi: "+err.message;}
+        finally{render();}
+      });
     }
 
     function renderCiroTab() {
@@ -892,23 +1065,25 @@
           </div>
         </form>
 
+        ${renderCapitalEntry()}
+        ${renderRevenueEdit()}
         <div class="flex justify-end"><button id="exportRevenueBtn" type="button" class="bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-3 py-2 text-xs font-semibold">Ciro Kayıtlarını Excel'e Aktar</button></div>
         <div class="bg-white rounded-xl border border-slate-200 overflow-x-auto">
           <table class="w-full text-xs sm:text-sm text-left">
             <thead class="bg-slate-100 text-slate-700">
-              <tr><th class="p-3">Tarih</th><th class="p-3">Ciro Türü</th><th class="p-3">Kanal</th><th class="p-3">Açıklama</th><th class="p-3 text-right">Fiş</th><th class="p-3">Giren Ortak</th><th class="p-3 text-right">Tutar</th><th class="p-3"></th></tr>
+              <tr><th class="p-3">Tarih</th><th class="p-3">Ciro Türü</th><th class="p-3">Kanal</th><th class="p-3">Açıklama</th><th class="p-3 text-right">Fiş</th><th class="p-3">Ortak</th><th class="p-3 text-right">Tutar</th><th class="p-3"></th></tr>
             </thead>
             <tbody class="divide-y divide-slate-100">
               ${[...state.revenues].reverse().map(r => `
                 <tr>
-                  <td class="p-3 whitespace-nowrap">${r.date}</td>
-                  <td class="p-3 whitespace-nowrap">${getRevenueSegment(r)}</td>
-                  <td class="p-3 whitespace-nowrap">${r.channel || "-"}</td>
-                  <td class="p-3">${r.desc || "-"}</td>
-                  <td class="p-3 text-right">${Number(r.ticketCount) || 0}</td>
-                  <td class="p-3 whitespace-nowrap">${r.partner}</td>
+                  <td class="p-3 whitespace-nowrap">${esc(r.date)}</td>
+                  <td class="p-3 whitespace-nowrap">${isCapitalRevenue(r)?'<span class="text-indigo-700 font-semibold">Sermaye Ödemesi</span>':esc(getRevenueSegment(r))}</td>
+                  <td class="p-3 whitespace-nowrap">${esc(r.channel || "-")}</td>
+                  <td class="p-3">${esc(r.desc || "-")}</td>
+                  <td class="p-3 text-right">${isCapitalRevenue(r)?"—":Number(r.ticketCount) || 0}</td>
+                  <td class="p-3 whitespace-nowrap">${esc(r.partner)}</td>
                   <td class="p-3 text-right font-bold text-teal-700 tabular-nums">${fmtTL(r.amount)}</td>
-                  <td class="p-3 text-right"><button data-del-rev="${r.id}" class="text-rose-600 hover:underline text-xs">Sil</button></td>
+                  <td class="p-3 text-right whitespace-nowrap"><button data-edit-rev="${esc(r.id)}" type="button" class="text-teal-700 hover:underline text-xs font-semibold mr-3" ${revenueEditBusy?"disabled":""}>Düzenle</button><button data-del-rev="${esc(r.id)}" type="button" class="text-rose-600 hover:underline text-xs" ${revenueEditBusy?"disabled":""}>Sil</button></td>
                 </tr>
               `).join("")}
             </tbody>
@@ -917,7 +1092,473 @@
       `;
     }
 
+    // Dosyalar tarayıcıda okunur; yalnızca onaylanan giderler mevcut odaya kaydedilir.
+    const EXP_CATEGORIES = ["Tedarikçi ve Malzeme","Kira ve Aidat","Personel ve SGK","Faturalar","Vergi ve Muhasebe","Diğer Giderler"];
+    const IMPORT_SOURCES = {tab:"TAB GIDA",atp:"ATP",bank:"Banka PDF"};
+    const esc = v => String(v ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+    const norm = v => String(v ?? "").normalize("NFKD").replace(/[\u0300-\u036f]/g,"").replace(/ı/g,"i").toLowerCase().replace(/\s+/g," ").trim();
+    const headerNorm = v => norm(v).replace(/[^a-z0-9]/g,"");
+    const cents = n => Math.round(Number(n)*100);
+    const amountTR = v => {
+      if (typeof v === "number") return Number.isFinite(v) ? v : NaN;
+      let s=String(v??"").trim().replace(/(?:TL|TRY|₺|\s)/gi,"").replace(/−/g,"-");
+      if (!s) return 0;
+      if (/^\(.*\)$/.test(s)) s="-"+s.slice(1,-1);
+      if (s.includes(",")) s=s.replace(/\./g,"").replace(",",".");
+      else if (/^[+-]?\d{1,3}(\.\d{3})+$/.test(s)) s=s.replace(/\./g,"");
+      return /^[+-]?\d+(\.\d+)?$/.test(s)?Number(s):NaN;
+    };
+    function importDate(v) {
+      let s="";
+      if(v instanceof Date && !isNaN(v)) s=[v.getUTCFullYear(),String(v.getUTCMonth()+1).padStart(2,"0"),String(v.getUTCDate()).padStart(2,"0")].join("-");
+      else if(typeof v==="number" && v>=20000 && v<=80000) s=new Date(Date.UTC(1899,11,30)+Math.floor(v)*86400000).toISOString().slice(0,10);
+      else {
+        const t=String(v??"").trim(), m=t.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4}|\d{2})(?:\s.*)?$/);
+        if(m) s=(m[3].length===2?"20"+m[3]:m[3])+"-"+m[2].padStart(2,"0")+"-"+m[1].padStart(2,"0");
+        else if(/^\d{4}-\d{2}-\d{2}(?:T.*|\s.*)?$/.test(t))s=t.slice(0,10);
+      }
+      if(!s)return "";
+      const d=new Date(s+"T00:00:00Z");return !isNaN(d)&&d.toISOString().slice(0,10)===s?s:"";
+    }
+    function classifyCategory(desc) {
+      const d=norm(desc);
+      if(/\b(kira|aidat)\b/.test(d))return "Kira ve Aidat";
+      if(/personel|maas|ucret odeme|avans|sgk|bordro|kiyafet/.test(d))return "Personel ve SGK";
+      if(/elektrik|dogalgaz|turkcell|vodafone|internet fatur|su fatur|telefon|kontur/.test(d))return "Faturalar";
+      if(/stopaj|vergi|muhasebe|\bkdv\b/.test(d))return "Vergi ve Muhasebe";
+      if(/malzeme|tedarik|gida|urun|stok/.test(d))return "Tedarikçi ve Malzeme";
+      return "Diğer Giderler";
+    }
+    function classifyTab(desc,type,debit,credit) {
+      const d=norm(desc),t=norm(type);
+      if(debit<=0 || credit>0 || /odeme|tahsilat|havale/.test(t))return ["excluded","Alacak / ödeme / gider olmayan hareket"];
+      if(/iade|iptal|indirim|duzeltme/.test(d))return ["review","İade / düzeltme; satışta zaten düşülmüş olabilir"];
+      if(/fatura/.test(t))return ["new","Fatura"];
+      if(/stopaj/.test(d))return ["review","Stopaj; vergi kaydıyla karşılaştırın"];
+      return ["review","Borç hareketi; gider niteliğini kontrol edin"];
+    }
+    function tabRentHint(desc,amount,date="",expenses=[]){
+      const d=norm(desc);
+      if(!/tab gida/.test(d)||/bsmv|fon transferi|komisyon|ucreti/.test(d))return "";
+      if(/\b(kira|aidat)\b/.test(d))return "Kira açıklaması var";
+      if(!/\bpn\s*7571549936736\b/.test(d))return "";
+      // Bu referans başka ödemelerde de kullanılıyor: tek başına kira olduğu anlamına gelmez.
+      const expected=cents(Math.abs(amount));
+      const invoiceMatch=expenses.some(e=>e.importSource==="tab"&&e.category==="Kira ve Aidat"&&String(e.date||"").slice(0,7)===String(date||"").slice(0,7)&&cents(e.amount)===expected);
+      if(invoiceMatch)return "TAB GIDA referansı ve aynı ayın kayıtlı kira faturası tutarı eşleşiyor";
+      if(expected===46200000)return "TAB GIDA referansı ve bilinen 462.000 TL kira tutarı eşleşiyor";
+      return "";
+    }
+    function isRentCandidate(r){
+      return r.category==="Kira ve Aidat" || ((r.source==="bank"||r.importSource==="bank")&&!!tabRentHint(r.desc,r.amount,r.date));
+    }
+    function classifyBank(desc,type,amount,date="") {
+      const d=norm(desc),t=norm(type);
+      if(amount>=0)return ["excluded","Gelen para / tahsilat"];
+      if(amount>-50)return ["excluded","50 TL altındaki banka çıkışı (aktarılmaz)"];
+      if(/fon alis|fon satis|doviz alis|doviz satis|virman|hesaplar arasi|vadeli hesap|giden havale[- ]+alesta restoran gida/.test(d) || /doviz/.test(t))return ["excluded","Yatırım / döviz / hesap aktarımı"];
+      if(/\bbsmv\b|fon transferi.*ucreti|uye isyeri.*ucreti|hizmet ucreti|komisyon|fon stopaj|doviz islem kmv/.test(d))return ["new","Banka kesintisi"];
+      const rentHint=tabRentHint(desc,amount,date,state.expenses||[]);
+      if(rentHint)return ["review","Olası kira ödemesi: "+rentHint+". Aynı ayın faturasıyla çift saymayın"];
+      if(/tab gida|atp yazilim/.test(d))return ["review","Tedarikçi ödemesi: ekstredeki faturayla çift saymayın"];
+      if(/fatura odemesi/.test(t))return ["review","Fatura ödemesi: mevcut faturayı kontrol edin"];
+      if(/para gonder|giden|eft|havale|fast/.test(t+" "+d))return ["review","Para transferi: gider / borç / ortak aktarımı ayrımını kontrol edin"];
+      return ["review","Çıkış hareketi: gider niteliğini kontrol edin"];
+    }
+    function parseStatementSheets(sheets) {
+      const out=[],warnings=[]; let recognized=0;
+      for(const {name,rows} of sheets) {
+        const hi=rows.findIndex(row=>{const h=row.map(headerNorm);return h.includes("tarih")&&h.includes("aciklama")&&h.some(x=>x==="borc"||x==="borctl")&&h.some(x=>x==="alacak"||x==="alacaktl")});
+        if(hi<0)continue;
+        recognized++;
+        const headers=rows[hi].map(headerNorm), idx=(...xs)=>headers.findIndex(h=>xs.includes(h));
+        const di=idx("tarih"),fi=idx("fisno"),doc=idx("dokumanno","haricibelgeno","belgeno"),ti=idx("fisturu"),de=idx("aciklama"),bi=idx("borc","borctl"),ci=idx("alacak","alacaktl");
+        const atp=idx("haricibelgeno")>=0 && idx("borctl")>=0;
+        if(fi<0 || doc<0) throw Error("Fiş veya belge numarası sütunu bulunamadı: "+name);
+        const customerRow=rows.find(row=>row.some(v=>headerNorm(v)==="musterino"));
+        const customer=customerRow && customerRow.filter(v=>String(v??"").trim() && headerNorm(v)!=="musterino").map(String)[0];
+        if(!customer)throw Error("Müşteri numarası bulunamadı; güvenli tekrar kontrolü yapılamıyor.");
+        for(let i=hi+1;i<rows.length;i++){
+          const row=rows[i],date=importDate(row[di]),desc=String(row[de]??"").trim();
+          if(!date){
+            if(String(row[di]??"").trim() && !/musteri|tarih|toplam/.test(norm(row[di]))) warnings.push(name+" satır "+(i+1)+": tarih okunamadı");
+            continue;
+          }
+          const debit=amountTR(row[bi]),credit=amountTR(row[ci]);
+          if(!Number.isFinite(debit)||!Number.isFinite(credit))throw Error(name+" satır "+(i+1)+": borç/alacak tutarı okunamadı.");
+          const slip=String(row[fi]??"").trim(),documentNo=String(row[doc]??"").trim(),type=String(row[ti]??"").trim();
+          if(!slip&&!documentNo)throw Error(name+" satır "+(i+1)+": fiş/belge no eksik; güvenli tekrar kontrolü yapılamıyor.");
+          let source=atp?"atp":"tab", amount=debit, status,reason,fx="";
+          if(!atp){[status,reason]=classifyTab(desc,type,debit,credit);}
+          else {
+            const currency=String(row[idx("dovizcinsi")]??"").trim();
+            const fxDebit=amountTR(row[idx("borcdoviz")]);
+            const fxCredit=amountTR(row[idx("alacakdoviz")]);
+            if(/^bnk/i.test(documentNo)||/tahsilat|odeme/.test(norm(desc))){status="excluded";reason="Tahsilat / ödeme";amount=0;}
+            else if(credit>0&&debit===0){status="review";reason="ATP TL faturası; belgeyle doğrulayın";amount=credit;}
+            else if(debit>0&&credit===0){status="review";reason="ATP TL hareketi; belgeyle doğrulayın";amount=debit;}
+            else if(fxDebit>0&&fxCredit===0){status="review";reason="Dövizli fatura — TL tutarını faturadan girin";amount=0;fx=fxDebit+" "+currency;}
+            else {status="excluded";reason="Gider niteliğinde olmayan hareket";amount=0;}
+          }
+          out.push({source,date,desc:desc||"Ekstre hareketi",amount:Math.max(0,Math.round(amount*100)/100),category:classifyCategory(desc),status,reason,ref:[slip,documentNo].filter(Boolean).join(" / ")+" · Borç "+fmtTL(debit)+" / Alacak "+fmtTL(credit),fx,
+            identity:documentNo && ((!atp&&/fatura/.test(norm(type)))||(atp&&status!=="excluded"))?[source,norm(customer),"invoice",norm(documentNo)]:[source,norm(customer),date,norm(slip),norm(documentNo),norm(desc),cents(debit),cents(credit),fx],
+            related:documentNo && ((!atp&&/fatura/.test(norm(type)))||(atp&&status!=="excluded"))?[source,norm(customer),"invoice",norm(documentNo)]:[source,norm(customer),date,norm(slip),norm(documentNo),norm(desc)]});
+        }
+      }
+      if(!recognized)throw Error("TAB GIDA / ATP ekstre başlıkları bulunamadı. Lütfen orijinal .xls veya .xlsx ekstreyi kullanın.");
+      if(warnings.length)throw Error(warnings.slice(0,5).join("; ") + ". Eksik aktarımı önlemek için kayıt yapılmadı.");
+      if(!out.length)throw Error("Tarihli ekstre işlemi bulunamadı.");
+      return out;
+    }
+    // PDF.js metin koordinatları: açıklamalar bazı işlemlerde tarih satırından önce başlar.
+    function parseBankPages(pages) {
+      const out=[]; let account="", allDateRows=0;
+      for(const page of pages) {
+        const entries=page.items.filter(x=>String(x.text).trim());
+        const text=entries.map(x=>x.text).join(" ");
+        const a=text.match(/\bTR\s*(?:\d\s*){24}\b/i);
+        if(a){const next=a[0].replace(/\s/g,"").toUpperCase();if(account&&account!==next)throw Error("PDF içinde farklı banka hesapları var.");account=next;}
+        const lines=[];
+        for(const item of entries.sort((a,b)=>a.y-b.y||a.x-b.x)){
+          let line=lines[lines.length-1];
+          if(!line||Math.abs(line.y-item.y)>0.0025){line={y:item.y,items:[]};lines.push(line);}
+          line.items.push(item);
+        }
+        const header=lines.findIndex(l=>{const t=norm(l.items.map(x=>x.text).join(" "));return t.includes("tarih")&&t.includes("saat")&&t.includes("aciklama")&&t.includes("bakiye")});
+        if(header<0)throw Error("PDF sayfa "+page.number+": banka işlem tablosu bulunamadı (taranmış PDF desteklenmez).");
+        const h=lines[header].items;
+        const pos=(s,fallback)=>h.find(x=>norm(x.text).includes(s))?.x??fallback;
+        const descX=pos("aciklama",.464),typeX=pos("islem",.238),channelX=pos("kanal",.345),timeX=pos("saat",.143);
+        // Tutar sağa hizalıdır, bu yüzden sütun sınırları başlık konumunun biraz solundadır.
+        const boundaryDesc=descX-.012,boundaryAmt=descX+.25,boundaryBalance=pos("bakiye",.91)-.06;
+        const expectedDates=lines.slice(header+1).filter(l=>l.y<=.956&&l.items.some(x=>x.x<timeX-.012&&importDate(x.text))&&l.items.some(x=>/^\d{2}:\d{2}:\d{2}$/.test(x.text.trim()))).length;
+        const before=out.length;
+        let pending=[];
+        for(const l of lines.slice(header+1)){
+          if(l.y>.956)break;
+          const cells=[[],[],[],[],[],[],[]];
+          l.items.sort((a,b)=>a.x-b.x).forEach(x=>{
+            const i=x.x<timeX-.012?0:x.x<typeX-.012?1:x.x<channelX-.012?2:x.x<boundaryDesc?3:x.x<boundaryAmt?4:x.x<boundaryBalance?5:6;
+            cells[i].push(x.text);
+          });
+          const c=cells.map(x=>x.join(" ").trim()), date=importDate(c[0]),time=c[1];
+          if(c[0]==="-"||norm(c[4]).includes("diger bekleyen islemler")){pending=[];continue;}
+          if(date){
+            allDateRows++;
+            const desc=[...pending,c[4]].filter(Boolean).join(" ").replace(/\s+/g," ").trim();pending=[];
+            const amount=amountTR(c[5]),balance=amountTR(c[6]);
+            if(!/^\d{2}:\d{2}:\d{2}$/.test(time)||!c[5]||!c[6]||!Number.isFinite(amount)||!Number.isFinite(balance)||!desc)throw Error("PDF sayfa "+page.number+": "+date+" "+time+" işlem satırı eksik okundu. Aktarma durduruldu.");
+            const [status,reason]=classifyBank(desc,c[2],amount,date);
+            out.push({source:"bank",date,desc,amount:Math.abs(amount),category:reason.startsWith("Olası kira ödemesi:")?"Kira ve Aidat":reason==="Banka kesintisi"?(/stopaj|kmv/.test(norm(desc))?"Vergi ve Muhasebe":"Diğer Giderler"):classifyCategory(desc),status,reason,ref:time+" · Bakiye "+fmtTL(balance),bankTime:time,bankAmount:amount,balance});
+          }else if(c[4]&&!c[0]&&!c[1]&&!c[5]&&!c[6])pending.push(c[4]);
+        }
+        if(out.length-before!==expectedDates)throw Error("PDF sayfa "+page.number+": işlem sayısı doğrulanamadı.");
+      }
+      if(!account)throw Error("Banka IBAN bilgisi bulunamadı; mükerrer kontrolü için orijinal ekstre gerekli.");
+      if(!allDateRows)throw Error("PDF içinden tarihli banka hareketi okunamadı.");
+      out.forEach(r=>{r.identity=["bank",account,r.date,r.bankTime,cents(r.bankAmount),cents(r.balance)];r.related=["bank",account,r.date,r.bankTime,cents(r.bankAmount),cents(r.balance)];});
+      return out;
+    }
+    let importRows=[], importBusy=false, importMessage="", importFilter="actionable", importCategoryFilter="all", importFileName="", expenseEditId=null, showDeletedImports=false;
+    let importScope="";
+    const roomScope=()=> (state.cloudConfig?.firebaseJson||"")+"|"+(state.cloudConfig?.roomId||"");
+    const importLedger=s=>Array.isArray(s.deletedImportedExpenses)?s.deletedImportedExpenses:[];
+    const hashKey=async data=>{
+      if(!globalThis.crypto?.subtle)throw Error("Güvenli dosya aktarımı için uygulamayı HTTPS veya localhost üzerinden açın.");
+      const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(data)));
+      return Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,"0")).join("");
+    };
+    async function prepareImportRows(rows) {
+      const totals=new Map(),seen=new Map();
+      for(const r of rows){const base=JSON.stringify(r.identity);totals.set(base,(totals.get(base)||0)+1);}
+      return Promise.all(rows.map(async r=>{
+        const base=JSON.stringify(r.identity),n=(seen.get(base)||0)+1;seen.set(base,n);
+        const key=await hashKey([...r.identity,n]),relatedKey=await hashKey(r.related);
+        if(totals.get(base)>1&&r.status!=="excluded"){r.status="review";r.reason+=" · Aynı kimlikli birden fazla satır; ayrı işlem olduğunu doğrulayın";}
+        const {identity,related,bankTime,bankAmount,balance,...clean}=r;
+        return {...clean,key,relatedKey,selected:false,reviewConfirmed:false};
+      }));
+    }
+    const scriptPromises={};
+    function loadImportScript(url,globalName){
+      if(window[globalName])return Promise.resolve();
+      if(!scriptPromises[url])scriptPromises[url]=new Promise((resolve,reject)=>{
+        const s=document.createElement("script");s.src=url;s.onload=()=>window[globalName]?resolve():reject(Error("Dosya okuma kütüphanesi yüklenemedi."));
+        s.onerror=()=>{delete scriptPromises[url];s.remove();reject(Error("Dosya okuma kütüphanesi indirilemedi. İnternet bağlantısını kontrol edin."));};document.head.append(s);
+      });
+      return scriptPromises[url];
+    }
+    async function readImportFile(file){
+      const ext=file.name.split(".").pop().toLowerCase();
+      if(file.size>30*1024*1024)throw Error("Dosya 30 MB sınırını aşıyor.");
+      const bytes=await file.arrayBuffer();
+      if(["xls","xlsx"].includes(ext)){
+        await loadImportScript("https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js","XLSX");
+        const wb=XLSX.read(bytes,{type:"array",cellDates:false});
+        return parseStatementSheets(wb.SheetNames.map(name=>({name,rows:XLSX.utils.sheet_to_json(wb.Sheets[name],{header:1,raw:true,defval:"",blankrows:true})})));
+      }
+      if(ext==="pdf"){
+        const base="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/";
+        await loadImportScript(base+"pdf.min.js","pdfjsLib");
+        pdfjsLib.GlobalWorkerOptions.workerSrc=base+"pdf.worker.min.js";
+        const doc=await pdfjsLib.getDocument({data:new Uint8Array(bytes),isEvalSupported:false}).promise;
+        try{
+          const pages=[];
+          for(let n=1;n<=doc.numPages;n++){
+            const p=await doc.getPage(n), vp=p.getViewport({scale:1}), tc=await p.getTextContent();
+            pages.push({number:n,items:tc.items.filter(i=>i.str).map(i=>({text:i.str,x:i.transform[4]/vp.width,y:1-i.transform[5]/vp.height}))});
+          }
+          return parseBankPages(pages);
+        } finally {await doc.destroy();}
+      }
+      throw Error("Yalnızca .xls, .xlsx veya .pdf yükleyin.");
+    }
+    function existingImportMatch(s,r){
+      return s.expenses.find(e=>e.importKey===r.key)||importLedger(s).find(e=>e.importKey===r.key);
+    }
+    function possibleMatches(s,r) {
+      return s.expenses.filter(e=>{
+        if(e.importKey===r.key)return false;
+        if(e.importRelatedKey===r.relatedKey)return true;
+        if(e.importSource===r.source)return false;
+        if(r.amount<=0||cents(e.amount)!==cents(r.amount))return false;
+        if(e.date===r.date)return true;
+        return String(e.date||"").slice(0,7)===String(r.date||"").slice(0,7)&&isRentCandidate(e)&&isRentCandidate(r);
+      });
+    }
+    function importStatus(s,r){
+      if(s.expenses.some(e=>e.importKey===r.key))return "duplicate";
+      if(importLedger(s).some(e=>e.importKey===r.key))return "deleted";
+      if(r.status==="excluded")return "excluded";
+      if(r.status==="review"||possibleMatches(s,r).length)return "review";
+      return "new";
+    }
+    const statusLabel={new:"Yeni gider",review:"Kontrol gerekli",duplicate:"Zaten kayıtlı",deleted:"Daha önce silinmiş",excluded:"Gider dışı"};
+    const statusColor={new:"bg-emerald-100 text-emerald-800",review:"bg-amber-100 text-amber-900",duplicate:"bg-slate-100 text-slate-600",deleted:"bg-rose-100 text-rose-700",excluded:"bg-slate-100 text-slate-600"};
+    const optionCategories=(v)=>[...new Set([...EXP_CATEGORIES,v].filter(Boolean))].map(c=>`<option value="${esc(c)}" ${v===c?"selected":""}>${esc(c)}</option>`).join("");
+    function renderImportPanel(){
+      const counts={new:0,review:0,duplicate:0,deleted:0,excluded:0};
+      importRows.forEach(r=>counts[importStatus(state,r)]++);
+      const eligible=r=>["new","review"].includes(importStatus(state,r));
+      const selected=importRows.filter(r=>r.selected&&eligible(r)&&(importStatus(state,r)!=="review"||r.reviewConfirmed));
+      const visible=importRows.filter(r=>(importFilter==="all" || (importFilter==="actionable"?eligible(r):importStatus(state,r)===importFilter))&&(importCategoryFilter==="all"||r.category===importCategoryFilter||existingImportMatch(state,r)?.category===importCategoryFilter));
+      return `<section class="bg-white rounded-xl border border-slate-200 p-4 space-y-4">
+        <div><h2 class="font-bold text-slate-800">Dosyadan gider aktar</h2><p class="text-xs text-slate-500 mt-1">TAB GIDA / ATP Excel ekstresi veya Yapı Kredi hesap hareketleri PDF. Dosya önce bu cihazda okunur; giderler yalnızca onayla kaydedilir. Banka PDF’sinde 50 TL altındaki eksi hareketler gider dışı bırakılır.</p></div>
+        <div class="flex flex-wrap gap-2 items-center">
+          <label class="inline-flex cursor-pointer bg-slate-900 text-white rounded-lg px-3 py-2 text-sm font-semibold">Excel veya PDF seç<input id="importFile" type="file" accept=".xls,.xlsx,.pdf" class="sr-only" ${importBusy?"disabled":""}></label>
+          ${importFileName?`<span class="text-xs text-slate-600">${esc(importFileName)}</span>`:""}
+          ${importRows.length?`<button id="clearImport" type="button" class="text-xs text-slate-600 underline" ${importBusy?"disabled":""}>Önizlemeyi temizle</button>`:""}
+        </div>
+        ${importMessage?`<div role="status" class="bg-slate-50 border rounded-lg p-3 text-sm whitespace-pre-wrap">${esc(importMessage)}</div>`:""}
+        ${importRows.length?`<div class="grid grid-cols-2 sm:grid-cols-5 gap-2">${Object.keys(counts).map(k=>`<div class="rounded-lg p-2 ${statusColor[k]}"><div class="text-xs">${statusLabel[k]}</div><b class="text-lg">${counts[k]}</b></div>`).join("")}</div>
+        <div class="bg-amber-50 border border-amber-200 text-amber-900 text-xs rounded-lg p-3">Ödemeler, iadeler ve belirsiz hareketler otomatik seçilmez. Özellikle tedarikçi faturası ile banka ödemesini iki ayrı gider olarak işaretlemeyin. Aynı tarih ve tutarda mevcut başka kaynaklı giderlerde, ayrıca aynı aya ait eşit tutarlı kira faturası/ödemelerinde kontrol gerekir. Aktarım tarihi, ekstre işlem tarihidir.</div>
+        <div class="flex flex-wrap gap-2 items-center justify-between"><div class="flex flex-wrap gap-2 items-center">
+          <select id="importFilter" class="border rounded-lg p-2 text-xs">${[["actionable","Yeni ve kontrol gerekenler"],["all","Tüm hareketler"],...Object.keys(counts).map(k=>[k,statusLabel[k]])].map(([k,l])=>`<option value="${k}" ${importFilter===k?"selected":""}>${l}</option>`).join("")}</select>
+          <select id="importCategoryFilter" aria-label="Kategori filtresi" class="border rounded-lg p-2 text-xs"><option value="all">Tüm kategoriler</option>${EXP_CATEGORIES.map(c=>`<option value="${esc(c)}" ${importCategoryFilter===c?"selected":""}>${esc(c)}</option>`).join("")}</select><button id="selectNewImports" class="border rounded-lg p-2 text-xs" type="button">Yalnız yeni giderleri seç</button><button id="unselectImports" class="border rounded-lg p-2 text-xs" type="button">Seçimi kaldır</button></div>
+          <div class="text-sm font-semibold">Seçili: <span id="importSelection">${selected.length} · ${fmtTL(selected.reduce((a,r)=>a+r.amount,0))}</span></div>
+        </div>
+        <div class="overflow-auto max-h-[550px] rounded-lg border border-slate-200"><table class="w-full text-xs text-left"><thead class="bg-slate-100 sticky top-0 z-10"><tr><th class="p-2">Aktar</th><th class="p-2">Tarih / Kaynak</th><th class="p-2">Açıklama / Belge</th><th class="p-2">Durum</th><th class="p-2">Kategori</th><th class="p-2 text-right">Tutar (₺)</th></tr></thead><tbody class="divide-y divide-slate-100">
+        ${visible.map(r=>{const status=importStatus(state,r),enabled=eligible(r)&&!importBusy,matches=possibleMatches(state,r);return `<tr><td class="p-2"><input aria-label="İşlemi aktar" type="checkbox" data-import-select="${r.key}" ${r.selected&&enabled&&(status!=="review"||r.reviewConfirmed)?"checked":""} ${enabled?"":"disabled"}></td>
+          <td class="p-2 whitespace-nowrap">${esc(r.date)}<div class="text-slate-500">${IMPORT_SOURCES[r.source]}</div></td>
+          <td class="p-2 min-w-[220px]">${esc(r.desc)}<div class="text-slate-400 mt-1">${esc(r.ref)}${r.fx?" · "+esc(r.fx):""}</div></td>
+          <td class="p-2 min-w-[185px]"><span class="rounded px-2 py-1 inline-block ${statusColor[status]}">${statusLabel[status]}</span><div class="text-slate-500 mt-1">${esc(r.reason)}${status==="duplicate"&&cents(existingImportMatch(state,r)?.amount)!==cents(r.amount)?" · Kaydedilen tutar farklı; mevcut gideri düzenleyin.":""}</div>${status==="duplicate"&&existingImportMatch(state,r)?.category!==r.category?`<div class="text-amber-800 mt-1">Kayıtlı kategori: ${esc(existingImportMatch(state,r)?.category||"-")}. Önerilen: ${esc(r.category)}. Mevcut gideri düzenleyin.</div>`:""}${matches.length?`<div class="text-amber-800 mt-1">Olası eşleşme: ${matches.slice(0,3).map(e=>esc(e.date+" · "+e.desc+" · "+fmtTL(e.amount))).join("; ")}</div>`:""}</td>
+          <td class="p-2">${enabled?`<select data-import-category="${r.key}" class="border rounded p-1 max-w-[160px]">${optionCategories(r.category)}</select>`:esc(r.category)}</td>
+          <td class="p-2 text-right">${enabled?`<input data-import-amount="${r.key}" aria-label="Gider tutarı TL" type="number" min="0.01" step="0.01" value="${r.amount||""}" class="border rounded p-1 w-28 text-right">`:fmtTL(r.amount)}</td></tr>`;}).join("")||'<tr><td colspan="6" class="p-4 text-center text-slate-500">Bu filtrede hareket yok.</td></tr>'}</tbody></table></div>
+        <button id="commitImports" type="button" ${importBusy?"disabled":""} class="bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white rounded-lg px-4 py-2 text-sm font-semibold">Seçilen giderleri kaydet</button>`:""}
+      </section>`;
+    }
+    function renderExpenseEdit(){
+      const e=state.expenses.find(x=>x.id===expenseEditId);
+      if(!e)return "";
+      return `<form id="expenseEditForm" class="bg-slate-50 border border-teal-300 rounded-xl p-4 space-y-3"><h2 class="font-bold">Gideri düzenle</h2><div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+        <label class="text-xs">Tarih<input name="date" type="date" required value="${esc(e.date)}" class="block border rounded-lg p-2 w-full text-sm"></label>
+        <label class="text-xs">Kategori<select name="category" class="block border rounded-lg p-2 w-full text-sm">${optionCategories(e.category)}</select></label>
+        <label class="text-xs">Açıklama<input name="desc" required value="${esc(e.desc)}" class="block border rounded-lg p-2 w-full text-sm"></label>
+        <label class="text-xs">Tutar (₺)<input name="amount" type="number" required step=".01" min=".01" value="${esc(e.amount)}" class="block border rounded-lg p-2 w-full text-sm"></label>
+      </div><div class="flex gap-2"><button class="bg-teal-700 text-white px-4 py-2 rounded-lg text-sm" type="submit">Değişiklikleri kaydet</button><button id="cancelExpenseEdit" class="border rounded-lg px-3 py-2 text-sm" type="button">Vazgeç</button></div></form>`;
+    }
+    function renderDeletedImports(){
+      const rows=importLedger(state);
+      return rows.length?`<section class="bg-white border rounded-xl p-4"><button id="toggleDeletedImports" class="font-semibold text-sm text-slate-700" type="button">${showDeletedImports?"−":"+"} Silinen dosya kayıtları (${rows.length})</button>
+        ${showDeletedImports?`<p class="text-xs text-slate-500 mt-2">Bu işlemler raporlara dahil değildir ve tekrar yüklemede atlanır. Geri yükleyerek gider listesine alabilirsiniz.</p><div class="overflow-auto max-h-80"><table class="w-full text-xs mt-3"><tbody class="divide-y">${rows.map(e=>`<tr><td class="p-2">${esc(e.date)}</td><td class="p-2">${esc(e.desc)}</td><td class="p-2 text-right">${fmtTL(e.amount)}</td><td class="p-2 text-right"><button data-restore-import="${esc(e.importKey)}" type="button" class="text-teal-700 font-semibold">Geri yükle</button></td></tr>`).join("")}</tbody></table></div>`:""}</section>`:"";
+    }
+    // Gider aktarımı ve düzenlemeleri için bulut konfigürasyonu varsa yerel kaçış yoktur.
+    // Transaction, iki ortak aynı dosyayı aynı anda yüklediğinde anahtarı tekrar kontrol eder.
+    let expenseWriteBusy=false, expenseDeleteBusy=false;
+    const selectedExpenseIds=new Set();
+    let expenseSelectionScope="", expenseDeleteNotice="", expenseDeleteError=false;
+    function selectedExpenseRows(){
+      const scope=roomScope();
+      if(expenseSelectionScope!==scope){
+        selectedExpenseIds.clear();expenseDeleteNotice="";expenseDeleteError=false;
+        expenseSelectionScope=scope;
+      }
+      const rows=state.expenses.filter(e=>selectedExpenseIds.has(String(e.id)));
+      const liveIds=new Set(rows.map(e=>String(e.id)));
+      for(const id of selectedExpenseIds)if(!liveIds.has(id))selectedExpenseIds.delete(id);
+      return rows;
+    }
+    const expenseSelectionTotal=rows=>rows.reduce((a,e)=>a+(Number(e.amount)||0),0);
+    function deleteExpenseRows(s,confirmed){
+      const originals=new Map(confirmed.map(e=>[String(e.id),e]));
+      const rows=s.expenses.filter(e=>originals.has(String(e.id)));
+      // Başka bir ortağın onaydan önce/sonra değiştirdiği kayıtları yanlışlıkla silme.
+      for(const e of rows){
+        const original=originals.get(String(e.id));
+        if(["date","category","desc","amount","partner","importKey","importRelatedKey","importSource","importRef"].some(k=>e[k]!==original[k]))
+          throw Error("Seçilen giderlerden biri başka bir ortak tarafından değiştirildi. Listeyi güncelleyip tekrar kontrol edin; hiçbir gider silinmedi.");
+      }
+      const ledger=[...importLedger(s)],keys=new Set(ledger.map(e=>e.importKey)),deletedAt=new Date().toISOString();
+      for(const e of rows){
+        if(e.importKey&&!keys.has(e.importKey)){
+          ledger.push({...e,deletedAt});keys.add(e.importKey);
+        }
+      }
+      s.deletedImportedExpenses=ledger;
+      s.expenses=s.expenses.filter(e=>!originals.has(String(e.id)));
+      return {removed:rows.length,missing:originals.size-rows.length};
+    }
+    async function confirmExpenseDeletion(rows,individual=false){
+      if(expenseWriteBusy||expenseDeleteBusy||!rows.length)return;
+      const confirmed=structuredClone(rows),scope=roomScope();
+      const imported=confirmed.filter(e=>e.importKey).length,manual=confirmed.length-imported;
+      const summary=individual?confirmed[0].date+" · "+(confirmed[0].desc||confirmed[0].category)+" · "+fmtTL(confirmed[0].amount):confirmed.length+" seçili gider · Toplam "+fmtTL(expenseSelectionTotal(confirmed));
+      const warning=(manual?"\n"+manual+" manuel kayıt kalıcı olarak silinecek.":"")+(imported?"\n"+imported+" dosya kaydı, Silinen dosya kayıtları bölümüne alınacak ve aynı dosya tekrar yüklenirse atlanacak.":"");
+      if(!confirm(summary+" silinsin mi?"+warning))return;
+      if(scope!==roomScope())return;
+      expenseDeleteBusy=true;expenseDeleteNotice="Giderler siliniyor…";expenseDeleteError=false;
+      render();
+      try{
+        const result=await safeExpenseWrite(s=>deleteExpenseRows(s,confirmed));
+        if(scope===roomScope()){
+          const ids=new Set(confirmed.map(e=>String(e.id)));
+          for(const id of ids)selectedExpenseIds.delete(id);
+          if(expenseEditId!==null&&ids.has(String(expenseEditId)))expenseEditId=null;
+          expenseDeleteNotice=result.removed+" gider silindi."+(result.missing?" "+result.missing+" gider zaten silinmişti.":"");
+        }
+      }catch(err){
+        if(scope===roomScope()){
+          expenseDeleteNotice="Giderler silinemedi: "+err.message;expenseDeleteError=true;
+        }
+      }finally{expenseDeleteBusy=false;render();}
+    }
+    function bindExpenseSelectionEvents(){
+      const get=id=>document.getElementById(id);
+      const boxes=[...document.querySelectorAll("[data-select-exp]")],all=get("selectAllExpenses");
+      const refresh=()=>{
+        const rows=selectedExpenseRows(),count=rows.length,total=state.expenses.length,busy=expenseWriteBusy||expenseDeleteBusy;
+        boxes.forEach(box=>{box.checked=selectedExpenseIds.has(box.dataset.selectExp);box.disabled=busy;});
+        if(all){all.checked=total>0&&count===total;all.indeterminate=count>0&&count<total;all.disabled=busy||total===0;}
+        const label=get("expenseSelectedSummary");
+        if(label)label.textContent=count+" / "+total+" seçili · "+fmtTL(expenseSelectionTotal(rows));
+        for(const id of ["deleteSelectedExpenses","clearExpenseSelection"]){const btn=get(id);if(btn)btn.disabled=busy||count===0;}
+      };
+      for(const box of boxes)box.addEventListener("change",()=>{
+        if(expenseWriteBusy||expenseDeleteBusy)return;
+        selectedExpenseRows();
+        if(box.checked)selectedExpenseIds.add(box.dataset.selectExp);else selectedExpenseIds.delete(box.dataset.selectExp);
+        refresh();
+      });
+      all?.addEventListener("change",()=>{
+        if(expenseWriteBusy||expenseDeleteBusy)return;
+        selectedExpenseRows();selectedExpenseIds.clear();
+        if(all.checked)for(const e of state.expenses)selectedExpenseIds.add(String(e.id));
+        refresh();
+      });
+      get("clearExpenseSelection")?.addEventListener("click",()=>{if(!expenseWriteBusy&&!expenseDeleteBusy){selectedExpenseIds.clear();refresh();}});
+      get("deleteSelectedExpenses")?.addEventListener("click",()=>confirmExpenseDeletion(selectedExpenseRows()));
+      refresh();
+    }
+    async function safeExpenseWrite(mutator){
+      if(expenseWriteBusy)throw Error("Bir gider kaydı halen kaydediliyor.");
+      expenseWriteBusy=true;
+      try {
+        if((state.cloudConfig?.firebaseJson||"").trim()){
+          if(cloudConnecting||!cloudDb||!cloudRoomRef||!cloudAuth?.currentUser)throw Error("Bulut bağlantısı hazır değil. Bağlandıktan sonra yeniden deneyin.");
+          const sdk=window.__FIREBASE_SDK__,ref=cloudRoomRef,db=cloudDb;
+          let committed=null,result;
+          await sdk.runTransaction(db,async tx=>{
+            const snap=await tx.get(ref);
+            if(!snap.exists())throw Error("Bulut odası bulunamadı.");
+            const latest=snap.data();
+            const next={...latest,expenses:Array.isArray(latest.expenses)?[...latest.expenses]:[],deletedImportedExpenses:Array.isArray(latest.deletedImportedExpenses)?[...latest.deletedImportedExpenses]:[]};
+            result=mutator(next);committed=next;
+            tx.set(ref,{expenses:next.expenses,deletedImportedExpenses:next.deletedImportedExpenses,updatedAt:new Date().toISOString()},{merge:true});
+          });
+          if(cloudRoomRef===ref&&committed)applyCloudData(committed);
+          return result;
+        }
+        const next=structuredClone(state), result=mutator(next);
+        // Storage failure must not present a successful write.
+        localStorage.setItem(STORAGE_KEY,JSON.stringify(next));state=next;
+        return result;
+      } finally {expenseWriteBusy=false;render();}
+    }
+    function bindExpenseImportEvents(){
+      const get=id=>document.getElementById(id);
+      const updateSelection=()=>{const selected=importRows.filter(r=>r.selected&&["new","review"].includes(importStatus(state,r))&&(importStatus(state,r)!=="review"||r.reviewConfirmed));const target=get("importSelection");if(target)target.textContent=selected.length+" · "+fmtTL(selected.reduce((a,r)=>a+r.amount,0));};
+      get("importFile")?.addEventListener("change",async e=>{
+        const file=e.target.files?.[0];if(!file||importBusy)return;
+        importBusy=true;importRows=[];importFilter="actionable";importCategoryFilter="all";importFileName=file.name;importMessage="Dosya okunuyor…";importScope=roomScope();render();
+        try{
+          const raw=await readImportFile(file);const prepared=await prepareImportRows(raw);
+          if(importScope!==roomScope())throw Error("Bulut odası değişti; dosyayı yeniden seçin.");
+          importRows=prepared;importRows.forEach(r=>{r.selected=importStatus(state,r)==="new"&&r.amount>0;r.reviewConfirmed=false;});
+          importMessage=prepared.length+" hareket okundu. Seçili yeni giderleri kontrol edip onaylayın.";
+        }catch(err){importMessage="Aktarım yapılamadı: "+err.message;importRows=[];}
+        finally{importBusy=false;render();}
+      });
+      get("clearImport")?.addEventListener("click",()=>{importRows=[];importFileName="";importMessage="";render();});
+      get("importFilter")?.addEventListener("change",e=>{importFilter=e.target.value;render();});
+      get("importCategoryFilter")?.addEventListener("change",e=>{importCategoryFilter=e.target.value;render();});
+      get("selectNewImports")?.addEventListener("click",()=>{if(importBusy)return;importRows.forEach(r=>{r.selected=importStatus(state,r)==="new"&&r.amount>0;r.reviewConfirmed=false;});render();});
+      get("unselectImports")?.addEventListener("click",()=>{if(importBusy)return;importRows.forEach(r=>{r.selected=false;r.reviewConfirmed=false;});render();});
+      for(const [attr,fn] of [["select",(r,e)=>{r.selected=e.checked;r.reviewConfirmed=e.checked;}],["category",(r,e)=>{r.category=e.value;}],["amount",(r,e)=>{r.amount=e.value===""?0:Number(e.value);if(importStatus(state,r)==="review"){r.reviewConfirmed=false;r.selected=false;const box=document.querySelector('[data-import-select="'+r.key+'"]');if(box)box.checked=false;}}]])document.querySelectorAll("[data-import-"+attr+"]").forEach(el=>el.addEventListener(attr==="amount"?"input":"change",()=>{const r=importRows.find(x=>x.key===el.getAttribute("data-import-"+attr));if(r&&!importBusy){fn(r,el);updateSelection();}}));
+      get("commitImports")?.addEventListener("click",async()=>{
+        if(importBusy)return;
+        if(importScope!==roomScope()){alert("Bulut odası değişti. Dosyayı tekrar seçin.");return;}
+        const picked=importRows.filter(r=>r.selected&&["new","review"].includes(importStatus(state,r))&&(importStatus(state,r)!=="review"||r.reviewConfirmed)).map(r=>({...r,knownMatches:possibleMatches(state,r).map(e=>e.id)}));
+        if(!picked.length){alert("Kaydedilecek gider seçin.");return;}
+        if(picked.some(r=>!Number.isFinite(r.amount)||r.amount<0.01||!r.date)){alert("Seçilmiş giderlerin TL tutarı pozitif ve tarihleri geçerli olmalı.");return;}
+        if(!confirm(picked.length+" gider ("+fmtTL(picked.reduce((a,r)=>a+r.amount,0))+") kaydedilsin mi? Kontrol gereken hareketlerin gider olduğunu ve daha önce kaydedilmediğini doğruladınız mı?"))return;
+        const partner=activePartner;importBusy=true;importMessage="Giderler kaydediliyor…";render();
+        try{
+          const result=await safeExpenseWrite(s=>{
+            let added=0,skipped=0,changed=0;
+            for(const r of picked){
+              if(existingImportMatch(s,r)){skipped++;continue;}
+              if(possibleMatches(s,r).some(e=>!r.knownMatches.includes(e.id))){changed++;continue;}
+              s.expenses.push({id:"imp_"+r.key,date:r.date,desc:r.desc,category:r.category,amount:Math.round(r.amount*100)/100,partner,importKey:r.key,importRelatedKey:r.relatedKey,importSource:r.source,importRef:r.ref});added++;
+            }
+            return {added,skipped,changed};
+          });
+          importRows.forEach(r=>{r.selected=false;r.reviewConfirmed=false;});
+          importMessage=result.added+" yeni gider kaydedildi. "+result.skipped+" mükerrer / silinmiş kayıt atlandı."+(result.changed?" "+result.changed+" işlemde yeni olası eşleşme bulundu; tekrar kontrol edin.":"");
+        }catch(err){importMessage="Giderler kaydedilemedi: "+err.message;}
+        finally{importBusy=false;render();}
+      });
+      document.querySelectorAll("[data-edit-exp]").forEach(b=>b.addEventListener("click",()=>{expenseEditId=b.dataset.editExp;render();get("expenseEditForm")?.scrollIntoView({behavior:"smooth",block:"center"});}));
+      get("cancelExpenseEdit")?.addEventListener("click",()=>{expenseEditId=null;render();});
+      get("expenseEditForm")?.addEventListener("submit",async ev=>{
+        ev.preventDefault();const f=new FormData(ev.currentTarget),id=expenseEditId,original=state.expenses.find(e=>e.id===id),amount=Number(f.get("amount"));
+        if(!original||!importDate(f.get("date"))||!Number.isFinite(amount)||amount<=0)return;
+        try{await safeExpenseWrite(s=>{const e=s.expenses.find(x=>x.id===id);if(!e)throw Error("Gider başka bir ortak tarafından silinmiş.");if(["date","category","desc","amount"].some(k=>e[k]!==original[k]))throw Error("Gider başka bir ortak tarafından değiştirildi. Yeniden açıp düzenleyin.");Object.assign(e,{date:f.get("date"),category:f.get("category"),desc:f.get("desc"),amount:Math.round(amount*100)/100});});expenseEditId=null;render();}catch(err){alert(err.message);}
+      });
+      document.querySelectorAll("[data-del-exp]").forEach(b=>b.addEventListener("click",()=>{
+        const e=state.expenses.find(x=>String(x.id)===b.dataset.delExp);
+        if(e)return confirmExpenseDeletion([e],true);
+      }));
+      bindExpenseSelectionEvents();
+      get("toggleDeletedImports")?.addEventListener("click",()=>{showDeletedImports=!showDeletedImports;render();});
+      document.querySelectorAll("[data-restore-import]").forEach(b=>b.addEventListener("click",async()=>{
+        const key=b.dataset.restoreImport;if(!confirm("İşlem geri yüklensin ve tekrar giderlere dahil edilsin mi?"))return;
+        try{await safeExpenseWrite(s=>{const item=importLedger(s).find(e=>e.importKey===key);if(!item)return;if(!s.expenses.some(e=>e.importKey===key)){const {deletedAt,...e}=item;s.expenses.push(e);}s.deletedImportedExpenses=importLedger(s).filter(e=>e.importKey!==key);});}catch(err){alert(err.message);}
+      }));
+    }
+
     function renderGiderTab() {
+      const selected=selectedExpenseRows(),busy=expenseWriteBusy||expenseDeleteBusy;
+      const selectionDisabled=busy||!selected.length?"disabled":"";
       return `
         <form id="expForm" class="bg-white rounded-xl border border-slate-200 p-4 grid grid-cols-1 sm:grid-cols-5 gap-3">
           <div>
@@ -944,30 +1585,44 @@
             <input name="amount" type="number" step="0.01" required placeholder="0.00" class="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-sm" />
           </div>
           <div class="flex items-end">
-            <button type="submit" class="w-full bg-rose-700 hover:bg-rose-800 text-white font-semibold rounded-lg px-4 py-2 text-sm">Gider Ekle</button>
+            <button type="submit" ${busy?"disabled":""} class="w-full bg-rose-700 hover:bg-rose-800 disabled:opacity-40 text-white font-semibold rounded-lg px-4 py-2 text-sm">Gider Ekle</button>
           </div>
         </form>
 
-        <div class="flex justify-end"><button id="exportExpenseBtn" type="button" class="bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-3 py-2 text-xs font-semibold">Gider Kayıtlarını Excel'e Aktar</button></div>
+        ${renderImportPanel()}
+        ${renderExpenseEdit()}
+        <div class="bg-white rounded-xl border border-slate-200 p-3 space-y-2">
+          <div class="flex flex-wrap gap-2 items-center justify-between">
+            <div><h2 class="font-bold text-sm text-slate-800">Gider kayıtları</h2><p id="expenseSelectedSummary" aria-live="polite" class="text-xs text-slate-600 mt-1">${selected.length} / ${state.expenses.length} seçili · ${fmtTL(expenseSelectionTotal(selected))}</p></div>
+            <div class="flex flex-wrap gap-2 items-center">
+              <button id="clearExpenseSelection" type="button" ${selectionDisabled} class="border border-slate-300 rounded-lg px-3 py-2 text-xs font-semibold disabled:opacity-40">Seçimi Kaldır</button>
+              <button id="deleteSelectedExpenses" type="button" ${selectionDisabled} class="bg-rose-700 hover:bg-rose-800 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-lg px-3 py-2 text-xs font-semibold">${expenseDeleteBusy?"Siliniyor…":"Seçilenleri Sil"}</button>
+              <button id="exportExpenseBtn" type="button" class="bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-3 py-2 text-xs font-semibold">Gider Kayıtlarını Excel'e Aktar</button>
+            </div>
+          </div>
+          ${expenseDeleteNotice?`<div role="status" class="rounded-lg border p-2 text-xs ${expenseDeleteError?"bg-rose-50 text-rose-800 border-rose-200":"bg-slate-50 text-slate-700 border-slate-200"}">${esc(expenseDeleteNotice)}</div>`:""}
+        </div>
         <div class="bg-white rounded-xl border border-slate-200 overflow-x-auto">
           <table class="w-full text-xs sm:text-sm text-left">
             <thead class="bg-slate-100 text-slate-700">
-              <tr><th class="p-3">Tarih</th><th class="p-3">Kategori</th><th class="p-3">Açıklama</th><th class="p-3">Giren Ortak</th><th class="p-3 text-right">Tutar</th><th class="p-3"></th></tr>
+              <tr><th class="p-3"><label class="flex items-center gap-2 whitespace-nowrap cursor-pointer"><input id="selectAllExpenses" type="checkbox" class="w-4 h-4 accent-rose-700" aria-label="Tüm giderleri seç" ${state.expenses.length&&selected.length===state.expenses.length?"checked":""} ${busy||!state.expenses.length?"disabled":""}>Tümü</label></th><th class="p-3">Tarih</th><th class="p-3">Kategori</th><th class="p-3">Açıklama</th><th class="p-3">Giren Ortak</th><th class="p-3 text-right">Tutar</th><th class="p-3"></th></tr>
             </thead>
             <tbody class="divide-y divide-slate-100">
-              ${[...state.expenses].reverse().map(e => `
+              ${[...state.expenses].sort((a,b)=>(b.date||"").localeCompare(a.date||"")).map(e => `
                 <tr>
-                  <td class="p-3 whitespace-nowrap">${e.date}</td>
-                  <td class="p-3 whitespace-nowrap">${e.category}</td>
-                  <td class="p-3">${e.desc || "-"}</td>
-                  <td class="p-3 whitespace-nowrap">${e.partner}</td>
+                  <td class="p-3"><input type="checkbox" class="w-4 h-4 accent-rose-700 cursor-pointer" data-select-exp="${esc(e.id)}" aria-label="${esc(e.date+" "+(e.desc||e.category)+" "+fmtTL(e.amount)+" giderini seç")}" ${selectedExpenseIds.has(String(e.id))?"checked":""} ${busy?"disabled":""}></td>
+                  <td class="p-3 whitespace-nowrap">${esc(e.date)}</td>
+                  <td class="p-3 whitespace-nowrap">${esc(e.category)}</td>
+                  <td class="p-3">${esc(e.desc || "-")}${e.importSource?`<div class="text-xs text-slate-500 mt-1">${esc(IMPORT_SOURCES[e.importSource]||e.importSource)} · ${esc(e.importRef||"")}</div>`:""}</td>
+                  <td class="p-3 whitespace-nowrap">${esc(e.partner)}</td>
                   <td class="p-3 text-right font-bold text-rose-700 tabular-nums">${fmtTL(e.amount)}</td>
-                  <td class="p-3 text-right"><button data-del-exp="${e.id}" class="text-rose-600 hover:underline text-xs">Sil</button></td>
+                  <td class="p-3 text-right whitespace-nowrap"><button data-edit-exp="${esc(e.id)}" ${busy?"disabled":""} class="text-teal-700 hover:underline disabled:opacity-40 text-xs font-semibold mr-3">Düzenle</button><button data-del-exp="${esc(e.id)}" ${busy?"disabled":""} class="text-rose-600 hover:underline disabled:opacity-40 text-xs">Sil</button></td>
                 </tr>
-              `).join("")}
+              `).join("")||'<tr><td colspan="7" class="p-4 text-center text-slate-500">Henüz gider kaydı yok.</td></tr>'}
             </tbody>
           </table>
         </div>
+        ${renderDeletedImports()}
       `;
     }
 
@@ -1136,7 +1791,10 @@
       if (sel) sel.addEventListener("change", e => { activePartner = e.target.value; saveLocal(); });
 
       document.querySelectorAll(".tab-btn").forEach(btn => {
-        btn.addEventListener("click", () => { activeTab = btn.dataset.tab; render(); });
+        btn.addEventListener("click", () => {
+          if(activeTab==="gider"&&btn.dataset.tab!=="gider"){selectedExpenseIds.clear();expenseDeleteNotice="";expenseDeleteError=false;}
+          activeTab = btn.dataset.tab; render();
+        });
       });
 
       const dInp = document.getElementById("repDateInput");
@@ -1168,6 +1826,7 @@
       const revForm = document.getElementById("revForm");
       if (revForm) revForm.addEventListener("submit", e => {
         e.preventDefault();
+        if(revenueEditBusy)return;
         const fd = new FormData(revForm);
         updateAndSync(s => {
           s.revenues.push({
@@ -1183,15 +1842,26 @@
         });
       });
 
+      if (activeTab === "ciro") {bindRevenueEditEvents();bindCapitalEntry();}
+
       document.querySelectorAll("[data-del-rev]").forEach(btn => {
-        btn.addEventListener("click", () => {
-          updateAndSync(s => { s.revenues = s.revenues.filter(x => x.id !== btn.dataset.delRev); });
+        btn.addEventListener("click", async () => {
+          if(revenueEditBusy)return;
+          const id=btn.dataset.delRev, record=state.revenues.find(r=>r.id===id);
+          if(record&&isCapitalRevenue(record)){
+            if(!confirm(fmtTL(record.amount)+" sermaye ödemesi silinsin mi?"))return;
+            try{await writeRevenueRows(rows=>rows.filter(x=>x.id!==id));if(revenueEditSession?.id===id)revenueEditSession=null;capitalNotice="Sermaye ödemesi silindi.";capitalError=false;}catch(err){capitalNotice=err.message;capitalError=true;}finally{render();}
+          }else{
+            if(revenueEditSession?.id===id){revenueEditSession=null;revenueEditNotice="";}
+            updateAndSync(s => { s.revenues = s.revenues.filter(x => x.id !== id); });
+          }
         });
       });
 
       const expForm = document.getElementById("expForm");
       if (expForm) expForm.addEventListener("submit", e => {
         e.preventDefault();
+        if(expenseWriteBusy||expenseDeleteBusy)return;
         const fd = new FormData(expForm);
         updateAndSync(s => {
           s.expenses.push({
@@ -1205,11 +1875,7 @@
         });
       });
 
-      document.querySelectorAll("[data-del-exp]").forEach(btn => {
-        btn.addEventListener("click", () => {
-          updateAndSync(s => { s.expenses = s.expenses.filter(x => x.id !== btn.dataset.delExp); });
-        });
-      });
+      if (activeTab === "gider") bindExpenseImportEvents();
 
       const payForm = document.getElementById("payForm");
       if (payForm) payForm.addEventListener("submit", e => {
