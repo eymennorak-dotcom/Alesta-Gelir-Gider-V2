@@ -254,7 +254,11 @@
     }
 
     const CAPITAL_SEGMENT = "Sermaye Ödemesi";
-    const isCapitalRevenue = r => r.segment === CAPITAL_SEGMENT;
+    // Sermaye yalnızca açıkça sermaye olarak işaretlenmiş kayıtlardır.
+    // Açıklama metninden tahmin ederek gerçek satış kaydını değiştirme.
+    const isCapitalRevenue = r => ["sermaye ödemesi","sermaye girişi","sermaye"].includes(String(r.segment||"").trim().toLocaleLowerCase("tr-TR"));
+    const salesRevenueRows = (rows=state.revenues) => rows.filter(r=>!isCapitalRevenue(r));
+    const capitalRevenueRows = (rows=state.revenues) => rows.filter(isCapitalRevenue);
     const sumRevenue = rows => rows.reduce((a,r)=>a+(Number(r.amount)||0),0);
     function getRevenueSegment(r) {
       if (isCapitalRevenue(r)) return CAPITAL_SEGMENT;
@@ -290,10 +294,12 @@
     }
 
     function computeReport() {
+      // Bütün ciro/fiş KPI'ları yalnızca bu satış kümesinden hesaplanır.
+      // Sermaye, toplam gelir ile gelir-gider farkı için ayrı tutulur.
+      const saleRows = salesRevenueRows();
+      const capitalRows = capitalRevenueRows();
       const refD = new Date(reportDate + "T12:00:00");
-      const dailyRev = state.revenues
-        .filter(r => r.date === reportDate)
-        .reduce((s, r) => s + (Number(r.amount) || 0), 0);
+      const dailySales = sumRevenue(saleRows.filter(r => r.date === reportDate));
 
       const weekDays = [];
       for (let i = 6; i >= 0; i--) {
@@ -301,19 +307,17 @@
         d.setDate(refD.getDate() - i);
         const iso = d.toISOString().slice(0, 10);
         const dayLabel = d.toLocaleDateString("tr-TR", { weekday: "short", day: "2-digit", month: "2-digit" });
-        const amt = state.revenues
-          .filter(r => r.date === iso)
-          .reduce((s, r) => s + (Number(r.amount) || 0), 0);
+        const amt = sumRevenue(saleRows.filter(r => r.date === iso));
         weekDays.push({ iso, dayLabel, amt });
       }
-      const weeklyRev = weekDays.reduce((s, x) => s + x.amt, 0);
+      const weeklySales = weekDays.reduce((s, x) => s + x.amt, 0);
 
-      const monthIncome = state.revenues.filter(r => (r.date || "").startsWith(reportMonth));
-      const monthRevs = monthIncome.filter(r=>!isCapitalRevenue(r));
-      const monthlyCapital = sumRevenue(monthIncome.filter(isCapitalRevenue));
+      const monthRevs = saleRows.filter(r => (r.date || "").startsWith(reportMonth));
+      const monthCapitalRows = capitalRows.filter(r => (r.date || "").startsWith(reportMonth));
+      const monthlyCapital = sumRevenue(monthCapitalRows);
       const monthlySales = sumRevenue(monthRevs);
       const monthExps = state.expenses.filter(e => (e.date || "").startsWith(reportMonth));
-      const monthlyRev = monthlySales + monthlyCapital;
+      const monthlyIncomeTotal = monthlySales + monthlyCapital;
       const monthlyExp = monthExps.reduce((s, e) => s + (Number(e.amount) || 0), 0);
       const restaurantRev = monthRevs.filter(r => getRevenueSegment(r) === "Restoran Tarafı").reduce((s, r) => s + (Number(r.amount) || 0), 0);
       const deliveryRev = monthRevs.filter(r => getRevenueSegment(r) === "Paket Servis").reduce((s, r) => s + (Number(r.amount) || 0), 0);
@@ -327,7 +331,7 @@
       const averageTicket = overallTicketStats.average;
       const restaurantAverageTicket = restaurantTicketStats.average;
       const deliveryAverageTicket = deliveryTicketStats.average;
-      const netDiff = monthlyRev - monthlyExp;
+      const netDiff = monthlyIncomeTotal - monthlyExp;
       const [yStr, mStr] = reportMonth.split("-");
       const year = Number(yStr) || new Date().getFullYear();
       const monthIdx = (Number(mStr) || 1) - 1;
@@ -340,7 +344,7 @@
       const prevMonthNum = prevMonthDate.getMonth() + 1;
       const prevMonthKey = `${prevYear}-${String(prevMonthNum).padStart(2, "0")}`;
       const prevMonthDays = new Date(prevYear, prevMonthNum, 0).getDate();
-      const prevMonthRevs = state.revenues.filter(r => !isCapitalRevenue(r) && (r.date || "").startsWith(prevMonthKey));
+      const prevMonthRevs = saleRows.filter(r => (r.date || "").startsWith(prevMonthKey));
       const previousMonthRev = prevMonthRevs.reduce((s, r) => s + (Number(r.amount) || 0), 0);
       const currentMonthKey = currentMonthStr();
       const today = new Date();
@@ -374,8 +378,8 @@
       const currentWeekEnd = toLocalISO(currentWeekEndDate);
       const previousWeekStart = toLocalISO(previousWeekStartDate);
       const previousWeekEnd = toLocalISO(previousWeekEndDate);
-      const currentWeekRev = completedWeekDays > 0 ? state.revenues.filter(r => !isCapitalRevenue(r) && r.date >= currentWeekStart && r.date <= currentWeekEnd).reduce((a,r) => a + (Number(r.amount)||0), 0) : 0;
-      const previousWeekRev = completedWeekDays > 0 ? state.revenues.filter(r => !isCapitalRevenue(r) && r.date >= previousWeekStart && r.date <= previousWeekEnd).reduce((a,r) => a + (Number(r.amount)||0), 0) : 0;
+      const currentWeekRev = completedWeekDays > 0 ? saleRows.filter(r => r.date >= currentWeekStart && r.date <= currentWeekEnd).reduce((a,r) => a + (Number(r.amount)||0), 0) : 0;
+      const previousWeekRev = completedWeekDays > 0 ? saleRows.filter(r => r.date >= previousWeekStart && r.date <= previousWeekEnd).reduce((a,r) => a + (Number(r.amount)||0), 0) : 0;
       const weekChangePercent = completedWeekDays > 0 && previousWeekRev > 0 ? ((currentWeekRev - previousWeekRev) / previousWeekRev) * 100 : null;
 
       // Weeks of selected month (1..5)
@@ -399,7 +403,7 @@
       for (let offset = 11; offset >= 0; offset--) {
         const d = new Date(year, monthIdx - offset, 1);
         const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
-        const rows = state.revenues.filter(r => !isCapitalRevenue(r) && (r.date || "").startsWith(key));
+        const rows = saleRows.filter(r => (r.date || "").startsWith(key));
         const total = rows.reduce((a, r) => a + (Number(r.amount) || 0), 0);
         const restaurant = rows.filter(r => getRevenueSegment(r) === "Restoran Tarafı").reduce((a, r) => a + (Number(r.amount) || 0), 0);
         const delivery = rows.filter(r => getRevenueSegment(r) === "Paket Servis").reduce((a, r) => a + (Number(r.amount) || 0), 0);
@@ -415,11 +419,11 @@
       for (let day = 1; day <= lastDay; day++) {
         const iso = `${reportMonth}-${String(day).padStart(2, "0")}`;
         const dayRows = monthRevs.filter(r => r.date === iso);
-        const capital = sumRevenue(monthIncome.filter(r=>isCapitalRevenue(r)&&r.date===iso));
+        const capital = sumRevenue(monthCapitalRows.filter(r=>r.date===iso));
         const sales = sumRevenue(dayRows);
         monthDays.push({
           iso, label: String(day),
-          total: sales+capital, sales, capital,
+          incomeTotal: sales+capital, sales, capital,
           restaurant: dayRows.filter(r => getRevenueSegment(r) === "Restoran Tarafı").reduce((a, r) => a + (Number(r.amount) || 0), 0),
           delivery: dayRows.filter(r => getRevenueSegment(r) === "Paket Servis").reduce((a, r) => a + (Number(r.amount) || 0), 0),
           tickets: dayRows.reduce((a, r) => a + (Number(r.ticketCount) || 0), 0),
@@ -431,7 +435,7 @@
         });
       }
 
-      return { dailyRev, weeklyRev, monthlyRev, monthlySales, monthlyCapital, monthlyExp, netDiff, weekDays, monthExps, weekBuckets, upcomingPayments, restaurantRev, deliveryRev, unclassifiedRev, monthlyTickets, restaurantTickets, deliveryTickets, averageTicket, restaurantAverageTicket, deliveryAverageTicket, monthDays, monthTrend, prevMonthKey, previousMonthRev, prevMonthDays, lastDay, elapsedDays, currentDailyAverage, previousDailyAverage, blendedDailyAverage, forecastMonthlyRevenue, forecastAvailable, currentMonthRecordedDays, previousMonthRecordedDays, currentWeekRev, previousWeekRev, weekChangePercent, currentWeekStart, currentWeekEnd, previousWeekStart, previousWeekEnd };
+      return { dailySales, weeklySales, monthlyIncomeTotal, monthlySales, monthlyCapital, monthlyExp, netDiff, weekDays, monthExps, weekBuckets, upcomingPayments, restaurantRev, deliveryRev, unclassifiedRev, monthlyTickets, restaurantTickets, deliveryTickets, averageTicket, restaurantAverageTicket, deliveryAverageTicket, monthDays, monthTrend, prevMonthKey, previousMonthRev, prevMonthDays, lastDay, elapsedDays, currentDailyAverage, previousDailyAverage, blendedDailyAverage, forecastMonthlyRevenue, forecastAvailable, currentMonthRecordedDays, previousMonthRecordedDays, currentWeekRev, previousWeekRev, weekChangePercent, currentWeekStart, currentWeekEnd, previousWeekStart, previousWeekEnd };
     }
 
     function computePartnerInvestments() {
@@ -473,7 +477,7 @@
 
       if (c1) chartWeekly = new Chart(c1, {
         type: "bar",
-        data: { labels, datasets: [{ label: "Günlük Toplam Gelir (₺)", data: rows.map(r => r.total), backgroundColor: "#0f766e", borderRadius: 5 }] },
+        data: { labels, datasets: [{ label: "Günlük Satış Cirosu (₺)", data: rows.map(r => r.sales), backgroundColor: "#0f766e", borderRadius: 5 }] },
         options: { responsive: true, maintainAspectRatio: false, plugins: { tooltip: tooltipMoney, legend: { display: false } }, scales: { y: moneyAxis } }
       });
 
@@ -484,12 +488,12 @@
           const monday = new Date(d); monday.setDate(d.getDate() - ((d.getDay() + 6) % 7));
           const key = monday.toISOString().slice(0, 10);
           if (!weeks.has(key)) weeks.set(key, { label: monday.toLocaleDateString("tr-TR", { day: "2-digit", month: "2-digit" }), total: 0 });
-          weeks.get(key).total += r.total;
+          weeks.get(key).total += r.sales;
         });
         const weekRows = [...weeks.values()];
         chartMonthlyWeeks = new Chart(c2, {
           type: "bar",
-          data: { labels: weekRows.map(w => w.label), datasets: [{ label: "Haftalık Toplam Gelir (₺)", data: weekRows.map(w => w.total), backgroundColor: "#1e293b", borderRadius: 5 }] },
+          data: { labels: weekRows.map(w => w.label), datasets: [{ label: "Haftalık Satış Cirosu (₺)", data: weekRows.map(w => w.total), backgroundColor: "#1e293b", borderRadius: 5 }] },
           options: { responsive: true, maintainAspectRatio: false, plugins: { tooltip: tooltipMoney, legend: { display: false } }, scales: { y: moneyAxis } }
         });
       }
@@ -506,7 +510,7 @@
 
       if (c4) chartRevenueTrend = new Chart(c4, {
         type: "line",
-        data: { labels, datasets: [{ label: "Toplam Gelir (₺)", data: rows.map(r => r.total), borderColor: "#0f766e", backgroundColor: "rgba(15,118,110,.12)", fill: true, tension: .2, pointRadius: 2 }, { label: "Satış Cirosu (₺)", data: rows.map(r=>r.sales), borderColor: "#4f46e5", borderDash: [5,4], tension: .2, pointRadius: 2 }] },
+        data: { labels, datasets: [{ label: "Toplam Satış Cirosu (₺)", data: rows.map(r => r.sales), borderColor: "#0f766e", backgroundColor: "rgba(15,118,110,.12)", fill: true, tension: .2, pointRadius: 2 }] },
         options: { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false }, plugins: { tooltip: tooltipMoney }, scales: { y: moneyAxis } }
       });
 
@@ -557,9 +561,15 @@
     }
 
     function exportRevenueExcel() {
-      const rows = [...state.revenues].sort((a,b) => (a.date || "").localeCompare(b.date || ""));
+      const rows = salesRevenueRows().sort((a,b) => (a.date || "").localeCompare(b.date || ""));
       downloadExcel("ciro_kayitlari", ["Tarih", "Ciro Türü", "Kanal", "Açıklama", "Fiş Adedi", "Giren Ortak", "Tutar (TL)"],
-        rows.map(r => [r.date, getRevenueSegment(r), r.channel || "", r.desc || "", isCapitalRevenue(r)?0:Number(r.ticketCount) || 0, r.partner || "", Number(r.amount) || 0]));
+        rows.map(r => [r.date, getRevenueSegment(r), r.channel || "", r.desc || "", Number(r.ticketCount) || 0, r.partner || "", Number(r.amount) || 0]));
+    }
+
+    function exportCapitalExcel() {
+      const rows = capitalRevenueRows().sort((a,b) => (a.date || "").localeCompare(b.date || ""));
+      downloadExcel("sermaye_odemeleri", ["Tarih", "Kayıt Türü", "Kanal", "Açıklama", "Ödemeyi Yapan Ortak", "Sermaye Tutarı (TL)"],
+        rows.map(r => [r.date, CAPITAL_SEGMENT, r.channel || "", r.desc || "", r.partner || "", Number(r.amount) || 0]));
     }
 
     function exportExpenseExcel() {
@@ -579,15 +589,15 @@
       }
       const result = dates.map(date => {
         const allDay = state.revenues.filter(r => r.date === date);
-        const day = allDay.filter(r=>!isCapitalRevenue(r));
-        const capital = sumRevenue(allDay.filter(isCapitalRevenue));
+        const day = salesRevenueRows(allDay);
+        const capital = sumRevenue(capitalRevenueRows(allDay));
         const restaurant = day.filter(r => getRevenueSegment(r) === "Restoran Tarafı");
         const delivery = day.filter(r => getRevenueSegment(r) === "Paket Servis");
         const sum = arr => arr.reduce((a, r) => a + (Number(r.amount) || 0), 0);
         const tickets = arr => arr.reduce((a, r) => a + (Number(r.ticketCount) || 0), 0);
-        const restAmount = sum(restaurant), packAmount = sum(delivery), sales = sum(day), total = sales+capital;
+        const restAmount = sum(restaurant), packAmount = sum(delivery), sales = sum(day), incomeTotal = sales+capital;
         const restTickets = tickets(restaurant), packTickets = tickets(delivery), totalTickets = tickets(day);
-        return { date, restaurant: restAmount, delivery: packAmount, sales, capital, total, restTickets, packTickets, tickets: totalTickets, average: totalTickets ? sales / totalTickets : 0 };
+        return { date, restaurant: restAmount, delivery: packAmount, sales, capital, incomeTotal, restTickets, packTickets, tickets: totalTickets, average: totalTickets ? sales / totalTickets : 0 };
       });
       return result;
     }
@@ -596,7 +606,7 @@
       const rows = getRangeReportRows();
       downloadExcel(`ciro_raporu_${rangeStart}_${rangeEnd}`,
         ["Tarih", "Restoran Cirosu (TL)", "Paket Servis Cirosu (TL)", "Satış Cirosu (TL)", "Sermaye Ödemesi (TL)", "Toplam Gelir (TL)", "Restoran Fiş", "Paket Servis Fiş", "Toplam Fiş", "Fiş Başı Ortalama (TL)"],
-        rows.map(r => [r.date, r.restaurant, r.delivery, r.sales, r.capital, r.total, r.restTickets, r.packTickets, r.tickets, r.average]));
+        rows.map(r => [r.date, r.restaurant, r.delivery, r.sales, r.capital, r.incomeTotal, r.restTickets, r.packTickets, r.tickets, r.average]));
     }
 
     function render() {
@@ -664,10 +674,10 @@
         <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
           <div class="bg-white rounded-xl border border-slate-200 p-4">
             <div class="text-xs font-semibold text-slate-500">TOPLAM GELİR · CİRO + SERMAYE (${reportMonth})</div>
-            <div class="text-2xl font-bold text-teal-700 mt-1 tabular-nums">${fmtTL(rep.monthlyRev)}</div>
+            <div class="text-2xl font-bold text-teal-700 mt-1 tabular-nums">${fmtTL(rep.monthlyIncomeTotal)}</div>
             <div class="text-xs text-slate-600 mt-2">Satış cirosu: <b>${fmtTL(rep.monthlySales)}</b></div>
             <div class="text-xs text-indigo-700 mt-1">Sermaye ödemeleri: <b>${fmtTL(rep.monthlyCapital)}</b></div>
-            <div class="text-xs text-slate-500 mt-1">Günlük gelir: <b>${fmtTL(rep.dailyRev)}</b> • Son 7 Gün: <b>${fmtTL(rep.weeklyRev)}</b></div>
+            <div class="text-xs text-slate-500 mt-1">Günlük ciro: <b>${fmtTL(rep.dailySales)}</b> • Son 7 gün cirosu: <b>${fmtTL(rep.weeklySales)}</b> <span class="block text-slate-400">Sermaye hariç</span></div>
           </div>
           <div class="bg-white rounded-xl border border-slate-200 p-4">
             <div class="text-xs font-semibold text-slate-500">TOPLAM GİDER (${reportMonth})</div>
@@ -692,7 +702,7 @@
         <section class="bg-white rounded-xl border border-slate-200 p-4">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <div class="text-xs font-semibold text-slate-500">HAFTALIK SATIŞ CİROSU KARŞILAŞTIRMASI</div>
+              <div class="text-xs font-semibold text-slate-500">HAFTALIK SATIŞ CİROSU KARŞILAŞTIRMASI (SERMAYE HARİÇ)</div>
               <div class="text-xs text-slate-500 mt-1">Bu hafta (düne kadar: ${rep.currentWeekStart} – ${rep.currentWeekEnd}) · Önceki haftanın aynı günleri (${rep.previousWeekStart} – ${rep.previousWeekEnd})</div>
             </div>
             <div class="text-right">
@@ -708,12 +718,12 @@
 
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div class="bg-white rounded-xl border border-slate-200 p-4">
-            <div class="text-xs font-semibold text-slate-500">RESTORAN TARAFI (${reportMonth})</div>
+            <div class="text-xs font-semibold text-slate-500">RESTORAN CİROSU (${reportMonth})</div>
             <div class="text-xl font-bold text-teal-700 mt-1 tabular-nums">${fmtTL(rep.restaurantRev)}</div>
             <div class="text-xs text-slate-500 mt-1">Fiş: ${rep.restaurantTickets} · Fiş başı: ${rep.restaurantTickets ? fmtTL(rep.restaurantAverageTicket) : "—"}</div>
           </div>
           <div class="bg-white rounded-xl border border-slate-200 p-4">
-            <div class="text-xs font-semibold text-slate-500">PAKET SERVİS (${reportMonth})</div>
+            <div class="text-xs font-semibold text-slate-500">PAKET SERVİS CİROSU (${reportMonth})</div>
             <div class="text-xl font-bold text-blue-700 mt-1 tabular-nums">${fmtTL(rep.deliveryRev)}</div>
             <div class="text-xs text-slate-500 mt-1">Sipariş/fiş: ${rep.deliveryTickets} · Fiş başı: ${rep.deliveryTickets ? fmtTL(rep.deliveryAverageTicket) : "—"}</div>
           </div>
@@ -742,7 +752,7 @@
           </div>
           ${(() => {
             const rows = getRangeReportRows();
-            const total = rows.reduce((a,r) => a+r.total, 0);
+            const total = rows.reduce((a,r) => a+r.incomeTotal, 0);
             const sales=rows.reduce((a,r)=>a+r.sales,0), capital=rows.reduce((a,r)=>a+r.capital,0);
             const restaurant = rows.reduce((a,r) => a+r.restaurant, 0);
             const delivery = rows.reduce((a,r) => a+r.delivery, 0);
@@ -763,13 +773,13 @@
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Gelir − Gider</div><b class="text-base ${netTotal >= 0 ? "text-emerald-700" : "text-rose-700"}">${fmtTL(netTotal)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Fiş / Fiş Başı</div><b class="text-base">${tickets.toLocaleString("tr-TR")} / ${ticketedCount ? fmtTL(rangeAverageTicket) : "—"}</b></div>
             </div>
-            <div class="overflow-x-auto"><table class="w-full text-xs sm:text-sm text-left"><thead class="bg-slate-100 text-slate-600"><tr><th class="p-2">Tarih</th><th class="p-2 text-right">Restoran</th><th class="p-2 text-right">Paket Servis</th><th class="p-2 text-right">Satış Cirosu</th><th class="p-2 text-right">Sermaye</th><th class="p-2 text-right">Toplam Gelir</th><th class="p-2 text-right">Fiş</th><th class="p-2 text-right">Fiş Başı</th></tr></thead><tbody class="divide-y divide-slate-100">${rows.map(r => `<tr><td class="p-2">${r.date}</td><td class="p-2 text-right">${fmtTL(r.restaurant)}</td><td class="p-2 text-right">${fmtTL(r.delivery)}</td><td class="p-2 text-right">${fmtTL(r.sales)}</td><td class="p-2 text-right text-indigo-700">${fmtTL(r.capital)}</td><td class="p-2 text-right font-semibold">${fmtTL(r.total)}</td><td class="p-2 text-right">${r.tickets}</td><td class="p-2 text-right">${r.tickets ? fmtTL(r.average) : "—"}</td></tr>`).join("") || `<tr><td colspan="8" class="p-4 text-center text-slate-400">Bu tarih aralığında gelir kaydı yok.</td></tr>`}</tbody></table></div>`;
+            <div class="overflow-x-auto"><table class="w-full text-xs sm:text-sm text-left"><thead class="bg-slate-100 text-slate-600"><tr><th class="p-2">Tarih</th><th class="p-2 text-right">Restoran</th><th class="p-2 text-right">Paket Servis</th><th class="p-2 text-right">Satış Cirosu</th><th class="p-2 text-right">Sermaye</th><th class="p-2 text-right">Toplam Gelir</th><th class="p-2 text-right">Fiş</th><th class="p-2 text-right">Fiş Başı</th></tr></thead><tbody class="divide-y divide-slate-100">${rows.map(r => `<tr><td class="p-2">${r.date}</td><td class="p-2 text-right">${fmtTL(r.restaurant)}</td><td class="p-2 text-right">${fmtTL(r.delivery)}</td><td class="p-2 text-right">${fmtTL(r.sales)}</td><td class="p-2 text-right text-indigo-700">${fmtTL(r.capital)}</td><td class="p-2 text-right font-semibold">${fmtTL(r.incomeTotal)}</td><td class="p-2 text-right">${r.tickets}</td><td class="p-2 text-right">${r.tickets ? fmtTL(r.average) : "—"}</td></tr>`).join("") || `<tr><td colspan="8" class="p-4 text-center text-slate-400">Bu tarih aralığında gelir kaydı yok.</td></tr>`}</tbody></table></div>`;
           })()}
         </section>
 
         <div class="bg-white rounded-xl border border-slate-200 p-4">
-          <h2 class="text-sm font-bold text-slate-800 mb-1">Seçili Tarih Aralığında Günlük Toplam Gelir</h2>
-          <p class="text-xs text-slate-500 mb-3">Satış cirosu ve sermaye dahil toplam gelir karşılaştırması</p>
+          <h2 class="text-sm font-bold text-slate-800 mb-1">Seçili Tarih Aralığında Günlük Ciro Trendi</h2>
+          <p class="text-xs text-slate-500 mb-3">Yalnızca satış cirosu (sermaye hariç)</p>
           <div class="h-64"><canvas id="chartRevenueTrend"></canvas></div>
         </div>
 
@@ -803,7 +813,7 @@
             <table class="w-full text-xs sm:text-sm text-left">
               <thead class="bg-slate-100 text-slate-600"><tr><th class="p-2">Tarih</th><th class="p-2 text-right">Restoran</th><th class="p-2 text-right">Paket Servis</th><th class="p-2 text-right">Satış Cirosu</th><th class="p-2 text-right">Sermaye</th><th class="p-2 text-right">Toplam Gelir</th><th class="p-2 text-right">Fiş</th><th class="p-2 text-right">Fiş Başı</th></tr></thead>
               <tbody class="divide-y divide-slate-100">
-                ${rep.monthDays.filter(d => d.total || d.tickets).map(d => `<tr><td class="p-2">${d.iso}</td><td class="p-2 text-right">${fmtTL(d.restaurant)}</td><td class="p-2 text-right">${fmtTL(d.delivery)}</td><td class="p-2 text-right">${fmtTL(d.sales)}</td><td class="p-2 text-right text-indigo-700">${fmtTL(d.capital)}</td><td class="p-2 text-right font-semibold">${fmtTL(d.total)}</td><td class="p-2 text-right">${d.tickets}</td><td class="p-2 text-right">${d.tickets ? fmtTL(d.averageTicket) : "—"}</td></tr>`).join("") || `<tr><td colspan="8" class="p-4 text-center text-slate-400">Bu ay için günlük kayıt yok.</td></tr>`}
+                ${rep.monthDays.filter(d => d.incomeTotal || d.tickets).map(d => `<tr><td class="p-2">${d.iso}</td><td class="p-2 text-right">${fmtTL(d.restaurant)}</td><td class="p-2 text-right">${fmtTL(d.delivery)}</td><td class="p-2 text-right">${fmtTL(d.sales)}</td><td class="p-2 text-right text-indigo-700">${fmtTL(d.capital)}</td><td class="p-2 text-right font-semibold">${fmtTL(d.incomeTotal)}</td><td class="p-2 text-right">${d.tickets}</td><td class="p-2 text-right">${d.tickets ? fmtTL(d.averageTicket) : "—"}</td></tr>`).join("") || `<tr><td colspan="8" class="p-4 text-center text-slate-400">Bu ay için günlük kayıt yok.</td></tr>`}
               </tbody>
             </table>
           </div>
@@ -811,11 +821,11 @@
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div class="bg-white rounded-xl border border-slate-200 p-4">
-            <h2 class="text-sm font-bold text-slate-800 mb-3">Seçili Tarih Aralığında Günlük Toplam Gelir</h2>
+            <h2 class="text-sm font-bold text-slate-800 mb-3">Seçili Tarih Aralığında Günlük Satış Cirosu</h2>
             <div class="h-60"><canvas id="chartWeeklyDaily"></canvas></div>
           </div>
           <div class="bg-white rounded-xl border border-slate-200 p-4">
-            <h2 class="text-sm font-bold text-slate-800 mb-3">Seçili Tarih Aralığında Haftalık Toplam Gelir</h2>
+            <h2 class="text-sm font-bold text-slate-800 mb-3">Seçili Tarih Aralığında Haftalık Satış Cirosu</h2>
             <div class="h-60"><canvas id="chartMonthWeeks"></canvas></div>
           </div>
         </div>
@@ -997,7 +1007,7 @@
       const d=capitalDraft||{date:todayStr(),partner:activePartner,channel:"Havale / EFT",desc:"",amount:""};
       const field="block w-full border border-slate-300 rounded-lg px-2.5 py-2 text-sm bg-white";
       return `<form id="capitalRevenueForm" class="bg-indigo-50 border border-indigo-200 rounded-xl p-4 space-y-3">
-        <div><h2 class="font-bold text-indigo-900">Sermaye Ödemesi Girişi</h2><p class="text-xs text-slate-600 mt-1">Ortak tarafından yapılan sermaye ödemesi toplam gelire eklenir; satış cirosu, fiş adedi, fiş başı ortalama ve ciro tahmininden ayrı tutulur. Yatırım & Kâr bölümündeki kayıtlar otomatik değiştirilmez.</p></div>
+        <div><h2 class="font-bold text-indigo-900">Sermaye Ödemesi Girişi</h2><p class="text-xs text-slate-600 mt-1">Ortak tarafından yapılan sermaye ödemesi yalnızca toplam gelir ve gelir-gider farkını artırır. Satış cirosu, restoran/paket cirosu, grafikler, haftalık kıyas, ay sonu tahmini ve fiş hesaplarına dahil edilmez. Yatırım & Kâr bölümündeki kayıtlar otomatik değiştirilmez.</p></div>
         <fieldset class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3" ${revenueEditBusy?"disabled":""}>
           <label class="text-xs font-semibold text-slate-600">Tarih<input name="date" type="date" required class="${field}" value="${esc(d.date)}"></label>
           <label class="text-xs font-semibold text-slate-600">Ödemeyi Yapan Ortak<select name="partner" required class="${field}">${state.partners.map(p=>`<option value="${esc(p.id)}" ${p.id===d.partner?"selected":""}>${esc(p.name||p.id)}</option>`).join("")}</select></label>
@@ -1067,7 +1077,7 @@
 
         ${renderCapitalEntry()}
         ${renderRevenueEdit()}
-        <div class="flex justify-end"><button id="exportRevenueBtn" type="button" class="bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-3 py-2 text-xs font-semibold">Ciro Kayıtlarını Excel'e Aktar</button></div>
+        <div class="flex flex-wrap justify-end gap-2"><button id="exportCapitalBtn" type="button" class="bg-indigo-700 hover:bg-indigo-800 text-white rounded-lg px-3 py-2 text-xs font-semibold">Sermaye Ödemelerini Excel'e Aktar</button><button id="exportRevenueBtn" type="button" class="bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-3 py-2 text-xs font-semibold">Ciro Kayıtlarını Excel'e Aktar (Sermaye Hariç)</button></div>
         <div class="bg-white rounded-xl border border-slate-200 overflow-x-auto">
           <table class="w-full text-xs sm:text-sm text-left">
             <thead class="bg-slate-100 text-slate-700">
@@ -1820,6 +1830,8 @@
       if (exportReportBtn) exportReportBtn.addEventListener("click", exportReportExcel);
       const exportRevenueBtn = document.getElementById("exportRevenueBtn");
       if (exportRevenueBtn) exportRevenueBtn.addEventListener("click", exportRevenueExcel);
+      const exportCapitalBtn = document.getElementById("exportCapitalBtn");
+      if (exportCapitalBtn) exportCapitalBtn.addEventListener("click", exportCapitalExcel);
       const exportExpenseBtn = document.getElementById("exportExpenseBtn");
       if (exportExpenseBtn) exportExpenseBtn.addEventListener("click", exportExpenseExcel);
 
