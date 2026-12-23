@@ -602,6 +602,75 @@
       return result;
     }
 
+    // Masraf / ciro raporu yalnızca kaydedilmiş giderleri ve satış cirosunu kullanır.
+    function computeExpenseRevenueRatio(start = rangeStart, end = rangeEnd) {
+      const valid = Boolean(start && end && start <= end);
+      const inRange = row => valid && !!row.date && row.date >= start && row.date <= end;
+      const sales = sumRevenue(salesRevenueRows().filter(inRange));
+      const amounts = new Map(EXP_CATEGORIES.map(category => [category, 0]));
+      const expenseRows = state.expenses.filter(inRange);
+      for (const row of expenseRows) {
+        const category = String(row.category || "").trim() || "Diğer Giderler";
+        const amount = Number(row.amount);
+        amounts.set(category, (amounts.get(category) || 0) + (Number.isFinite(amount) ? amount : 0));
+      }
+      const ratio = amount => sales > 0 ? amount / sales * 100 : null;
+      const categories = [...amounts.entries()]
+        .map(([category, amount]) => ({ category, amount, percent: ratio(amount) }))
+        .sort((a, b) => b.amount - a.amount);
+      const total = categories.reduce((sum, row) => sum + row.amount, 0);
+      return { valid, sales, total, percent: ratio(total), categories, entryCount: expenseRows.length };
+    }
+
+    function renderExpenseRevenueRatio() {
+      const report = computeExpenseRevenueRatio();
+      const percentText = n => n === null ? "—" : "%" + n.toLocaleString("tr-TR", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+      // Ortak eksen: normalde 0–100; yüksek giderlerde genişletilir, negatif kayıtlar da gösterilir.
+      const ratios = report.categories.map(row => row.percent ?? 0);
+      const axisMin = Math.min(0, Math.floor(Math.min(...ratios) / 25) * 25);
+      const axisMax = Math.max(100, Math.ceil(Math.max(...ratios) / 25) * 25);
+      const position = n => (n - axisMin) / (axisMax - axisMin) * 100;
+      const zero = position(0);
+      const colors = {
+        "Personel ve SGK": "#2563eb",
+        "Tedarikçi ve Malzeme": "#d97706",
+        "Kira ve Aidat": "#7c3aed",
+        "Faturalar": "#0f766e",
+        "Vergi ve Muhasebe": "#be185d",
+        "Diğer Giderler": "#64748b"
+      };
+      return `
+        <section class="bg-white rounded-xl border border-slate-200 p-4 space-y-4" aria-labelledby="expenseRevenueRatioTitle">
+          <div>
+            <h2 id="expenseRevenueRatioTitle" class="text-sm font-bold text-slate-800">Masraf / Ciro Raporu</h2>
+            <p class="text-xs text-slate-500 mt-1">Tarih aralığı: ${esc(rangeStart)} – ${esc(rangeEnd)} · Yukarıdaki başlangıç ve bitiş tarihleriyle birlikte güncellenir.</p>
+            <p class="text-xs text-slate-500 mt-1">Her gider kategorisinin toplam satış cirosuna oranı (Restoran + Paket Servis + diğer satışlar; sermaye hariç).</p>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+            <div class="bg-teal-50 rounded-lg p-3"><div class="text-slate-600">Toplam Satış Cirosu</div><b class="text-lg text-teal-800 tabular-nums">${fmtTL(report.sales)}</b></div>
+            <div class="bg-rose-50 rounded-lg p-3"><div class="text-slate-600">Toplam Masraf</div><b class="text-lg text-rose-700 tabular-nums">${fmtTL(report.total)}</b></div>
+            <div class="bg-slate-100 rounded-lg p-3"><div class="text-slate-600">Toplam Masraf / Ciro</div><b class="text-lg ${report.percent !== null && report.percent > 100 ? "text-rose-700" : "text-slate-900"} tabular-nums">${percentText(report.percent)}</b></div>
+          </div>
+          ${!report.valid ? '<p class="text-xs text-amber-800">Geçerli bir tarih aralığı seçin.</p>' : report.sales <= 0 ? '<p class="bg-amber-50 rounded-lg p-3 text-xs text-amber-800">Bu aralıkta pozitif satış cirosu bulunmadığı için yüzdeler hesaplanamıyor. Gider tutarları aşağıda gösterilmektedir.</p>' : !report.entryCount ? '<p class="bg-amber-50 rounded-lg p-3 text-xs text-amber-800">Bu tarih aralığında gider kaydı bulunmuyor. Yüzdeler mevcut kayıtlara göre %0 olarak gösteriliyor.</p>' : ""}
+          <div class="space-y-3" role="group" aria-label="Gider kategorilerine göre yatay yüzde grafiği">
+            ${report.sales > 0 ? `<div class="flex justify-between text-xs text-slate-400 tabular-nums"><span>${percentText(axisMin)}</span><span>Gider / satış cirosu</span><span>${percentText(axisMax)}</span></div>` : ""}
+            ${report.categories.map(row => {
+              const value = row.percent;
+              const left = Math.min(zero, position(value ?? 0));
+              const width = Math.abs(position(value ?? 0) - zero);
+              return `<div>
+                <div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 mb-1 text-sm">
+                  <span class="font-semibold text-slate-700">${esc(row.category)}</span>
+                  <span class="flex gap-3 items-baseline tabular-nums"><span class="text-xs text-slate-500">${fmtTL(row.amount)}</span><b class="text-slate-900">${percentText(value)}</b></span>
+                </div>
+                ${value !== null ? `<div class="relative h-4 bg-slate-100 rounded-md overflow-hidden" aria-hidden="true"><div class="absolute top-0 bottom-0" style="left:${left}%;width:${width}%;background:${colors[row.category] || "#475569"}"></div>${axisMin < 0 ? `<div class="absolute top-0 bottom-0 w-px bg-slate-400" style="left:${zero}%"></div>` : ""}</div>` : ""}
+              </div>`;
+            }).join("")}
+          </div>
+          <p class="text-xs text-slate-500 border-t border-slate-100 pt-3">Hesap: kategori gideri ÷ toplam satış cirosu × 100. Yalnızca seçili dönemde kaydedilmiş giderler kullanılır; ileri tarihli ödeme planları dahil değildir. Oranlar giderlerin kendi içindeki dağılımını değil, ciroya yükünü gösterir.</p>
+        </section>`;
+    }
+
     function exportReportExcel() {
       const rows = getRangeReportRows();
       downloadExcel(`ciro_raporu_${rangeStart}_${rangeEnd}`,
@@ -776,6 +845,8 @@
             <div class="overflow-x-auto"><table class="w-full text-xs sm:text-sm text-left"><thead class="bg-slate-100 text-slate-600"><tr><th class="p-2">Tarih</th><th class="p-2 text-right">Restoran</th><th class="p-2 text-right">Paket Servis</th><th class="p-2 text-right">Satış Cirosu</th><th class="p-2 text-right">Sermaye</th><th class="p-2 text-right">Toplam Gelir</th><th class="p-2 text-right">Fiş</th><th class="p-2 text-right">Fiş Başı</th></tr></thead><tbody class="divide-y divide-slate-100">${rows.map(r => `<tr><td class="p-2">${r.date}</td><td class="p-2 text-right">${fmtTL(r.restaurant)}</td><td class="p-2 text-right">${fmtTL(r.delivery)}</td><td class="p-2 text-right">${fmtTL(r.sales)}</td><td class="p-2 text-right text-indigo-700">${fmtTL(r.capital)}</td><td class="p-2 text-right font-semibold">${fmtTL(r.incomeTotal)}</td><td class="p-2 text-right">${r.tickets}</td><td class="p-2 text-right">${r.tickets ? fmtTL(r.average) : "—"}</td></tr>`).join("") || `<tr><td colspan="8" class="p-4 text-center text-slate-400">Bu tarih aralığında gelir kaydı yok.</td></tr>`}</tbody></table></div>`;
           })()}
         </section>
+
+        ${renderExpenseRevenueRatio()}
 
         <div class="bg-white rounded-xl border border-slate-200 p-4">
           <h2 class="text-sm font-bold text-slate-800 mb-1">Seçili Tarih Aralığında Günlük Ciro Trendi</h2>
