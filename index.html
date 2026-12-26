@@ -1158,13 +1158,15 @@
       const net=r.credits-r.debits,comparisonNet=net+(r.stopaj||0),status=packStatus(r,report);
       // Ham fark daima gösterilir; karşılaştırılabilir fark ayrı tutulur.
       const comparable=status==="Karşılaştırılabilir"||status.endsWith("(kapsam içinde)");
-      return {...r,net,comparisonNet,raw:r.total-comparisonNet,status,matched:comparable?r.online-comparisonNet:null,matchedOnline:comparable?r.online:0,matchedNet:comparable?comparisonNet:0,unmatchedOnline:comparable?0:r.online};
+      const waitingForCari=["Cari satış yok","İlk cari satış öncesi","Son cari satış sonrası"].includes(status);
+      const waitingOnline=waitingForCari?r.online:0,otherUnmatchedOnline=!comparable&&!waitingForCari?r.online:0;
+      return {...r,net,comparisonNet,raw:r.total-comparisonNet,status,matched:comparable?r.online-comparisonNet:null,matchedOnline:comparable?r.online:0,matchedNet:comparable?comparisonNet:0,unmatchedOnline:comparable?0:r.online,waitingOnline,otherUnmatchedOnline};
     }
     function packTotals(rows){
-      const total=packEmpty();let matchedOnline=0,matchedNet=0,unmatchedOnline=0,matchedCount=0,unmatchedCount=0,missingCount=0;
-      for(const r of rows){packAdd(total,r);matchedOnline+=r.matchedOnline;matchedNet+=r.matchedNet;unmatchedOnline+=r.unmatchedOnline;if(r.matched===null)unmatchedCount++;else matchedCount++;if(r.status?.endsWith("(kapsam içinde)"))missingCount++;}
+      const total=packEmpty();let matchedOnline=0,matchedNet=0,unmatchedOnline=0,waitingOnline=0,otherUnmatchedOnline=0,matchedCount=0,unmatchedCount=0,missingCount=0;
+      for(const r of rows){packAdd(total,r);matchedOnline+=r.matchedOnline;matchedNet+=r.matchedNet;unmatchedOnline+=r.unmatchedOnline;waitingOnline+=r.waitingOnline;otherUnmatchedOnline+=r.otherUnmatchedOnline;if(r.matched===null)unmatchedCount++;else matchedCount++;if(r.status?.endsWith("(kapsam içinde)"))missingCount++;}
       const net=total.credits-total.debits,comparisonNet=net+total.stopaj;
-      return {...total,net,comparisonNet,raw:total.total-comparisonNet,matched:matchedCount?matchedOnline-matchedNet:null,matchedOnline,matchedNet,unmatchedOnline,matchedCount,unmatchedCount,missingCount};
+      return {...total,net,comparisonNet,raw:total.total-comparisonNet,matched:matchedCount?matchedOnline-matchedNet:null,matchedOnline,matchedNet,unmatchedOnline,waitingOnline,otherUnmatchedOnline,matchedCount,unmatchedCount,missingCount};
     }
     let packageOrders=[],packageCaris=[],packageDraft=null,packageDraftScope="",packageBaseId="",packageBusy=false,packageNotice="",packageError=false;
     let packageStart="",packageEnd="",packagePlatformFilter="all",packageDetail="daily",packageViewId="";
@@ -1194,10 +1196,27 @@
     function packAmountCell(value,{highlight=false}={}){
       return `<td class="p-2 text-right whitespace-nowrap tabular-nums ${highlight?(value>0?"text-rose-700 font-bold":value<0?"text-emerald-700 font-bold":"font-bold"):""}">${value===null?"—":packMoney(value)}</td>`;
     }
+    const packColumns=[
+      ["matched","Kontrol farkı (eşleşen)"],["waitingOnline","Cari kaydı beklenen online"],
+      ["total","Sipariş toplamı"],["door","Kapıda"],["online","Online"],["unknown","Diğer ödeme"],
+      ["otherUnmatchedOnline","Diğer kıyas dışı online"],["credits","Cari alacak"],["debits","Cari borç"],
+      ["net","Cari net"],["stopaj","Net e-stopaj"],["comparisonNet","Kıyas cari neti"],["raw","Ham fark (bilgi amaçlı)"]
+    ];
+    const packHeaders=packColumns.map(c=>c[1]);
     function packTableCells(r){
-      return [r.total,r.door,r.online,r.unknown,r.credits,r.debits,r.net,r.stopaj,r.comparisonNet].map(v=>packAmountCell(v)).join("")+packAmountCell(r.raw,{highlight:true})+packAmountCell(r.matched,{highlight:true});
+      return packColumns.map(([key])=>{
+        const value=r[key];
+        const cls=key==="matched"?"bg-teal-50 font-bold "+(value===null?"text-slate-500":value===0?"text-emerald-700":"text-rose-700"):key==="waitingOnline"?"bg-amber-50 font-semibold "+(value>0?"text-amber-900":"text-slate-500"):key==="raw"?"text-slate-400":"";
+        return '<td class="p-2 text-right whitespace-nowrap tabular-nums '+cls+'">'+(value===null?"—":packMoney(value))+'</td>';
+      }).join("");
     }
-    const packHeaders=["Sipariş toplamı","Kapıda","Online","Diğer ödeme","Cari alacak","Cari borç","Cari net","Net e-stopaj","Kıyas cari neti","Ham fark (stopaj hariç)","Online fark (eşleşen)"];
+    function packCariStatusLabel(platform,report){
+      const last=report.lastSale[platform],first=report.rows.find(r=>r.platform===platform&&r.online>0)?.date;
+      const since=last||first,asOf=report.end;
+      const days=since&&asOf?Math.max(0,Math.round((Date.parse(asOf)-Date.parse(since))/86400000)):null;
+      if(last)return "Son cari satış: "+shortDate(last)+(days===null?"":" · "+days+" gün önce");
+      return "Cari satış yok"+(days===null?"":" · ilk online satıştan beri "+days+" gün");
+    }
     let packageImportPreview=null,packagePreviewContext=null,packageReferenceDecisions={},packReviewBusy=false;
     let packageCheckCache={id:"",scope:"",checks:null,loading:false,error:""};
     let packAuditStatus="pending",packAuditCategory="all",packAuditPeriod="range",packAuditQuery="",packAuditPage=0,packChangePage=0;
@@ -1319,8 +1338,8 @@
       const canAnalyze=hasArchive?(packageOrders.length||packageCaris.length):(packageOrders.length&&packageCaris.length);
       const totals=v.total;
       const inputCls="border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white";
-      const tableHead=`<tr><th class="p-2 whitespace-nowrap">Tarih / platform</th>${packHeaders.map(h=>`<th class="p-2 text-right whitespace-nowrap">${h}</th>`).join("")}<th class="p-2 whitespace-nowrap">Durum</th></tr>`;
-      const tableRow=(label,r,status,cls="")=>`<tr class="${cls}"><td class="p-2 font-semibold whitespace-nowrap">${esc(label)}</td>${packTableCells(r)}<td class="p-2 text-xs text-slate-500 whitespace-nowrap">${esc(status)}</td></tr>`;
+      const tableHead=`<tr><th class="p-2 text-left">Tarih / platform</th>${packColumns.map(([key,h])=>`<th class="p-2 text-right ${key==="matched"?"bg-teal-100 text-teal-900 font-bold":key==="waitingOnline"?"bg-amber-100 text-amber-900 font-semibold":"whitespace-nowrap"}">${h}</th>`).join("")}<th class="p-2 whitespace-nowrap">Durum</th></tr>`;
+      const tableRow=(label,r,status,cls="",hint="")=>`<tr class="${cls}"><td class="p-2 font-semibold"><span class="block min-w-[80px] max-w-[125px] break-words">${esc(label)}</span>${hint?`<span class="block text-[10px] font-normal text-slate-500 mt-0.5 max-w-[105px]">${esc(hint)}</span>`:""}</td>${packTableCells(r)}<td class="p-2 text-xs text-slate-500 whitespace-nowrap">${esc(status)}</td></tr>`;
       const kpi=(label,value,cls,note)=>`<div class="rounded-xl border border-slate-200 bg-white p-3"><div class="text-xs text-slate-500">${label}</div><div class="text-lg font-bold tabular-nums ${cls}">${value===null?"—":packMoney(value)}</div><p class="text-xs text-slate-500 mt-1">${note}</p></div>`;
       return `<section class="bg-white border border-slate-200 rounded-xl p-4 space-y-4">
         <div><h2 class="text-lg font-bold">Paket Servis Mutabakatı</h2><p class="text-sm text-slate-500 mt-1">Sipariş sistemi ve TAB Gıda cari ekstrelerini yükleyerek günlük / platform bazında kontrol edin.</p></div>
@@ -1344,21 +1363,24 @@
           <div><label class="block text-xs font-semibold text-slate-500 mb-1" for="packPlatform">Platform</label><select id="packPlatform" class="${inputCls}"><option value="all">Tümü</option>${platforms.map(p=>`<option value="${esc(p)}" ${p===packagePlatformFilter?"selected":""}>${esc(p)}</option>`).join("")}</select></div>
           <div><label class="block text-xs font-semibold text-slate-500 mb-1" for="packDetail">Görünüm</label><select id="packDetail" class="${inputCls}"><option value="daily" ${packageDetail==="daily"?"selected":""}>Günlük toplam</option><option value="platform" ${packageDetail==="platform"?"selected":""}>Gün + platform</option></select></div>
         </div>
-        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div class="rounded-xl border-2 border-teal-200 bg-teal-50 p-4"><div class="text-sm font-semibold text-teal-900">Kontrol farkı (eşleşen) · Ana gösterge</div><div class="text-2xl font-bold tabular-nums mt-1 ${totals.matched===null?"text-slate-500":totals.matched===0?"text-emerald-700":"text-rose-700"}">${totals.matched===null?"—":packMoney(totals.matched)}</div><p class="text-xs text-teal-900 mt-1">Karşılaştırılabilen günlerde online satış − stopaj hariç cari net. İade ve düzeltmeler doğrulanmalıdır.</p></div>
+          <div class="rounded-xl border border-amber-200 bg-amber-50 p-4"><div class="text-sm font-semibold text-amber-900">Cari kaydı beklenen online satış</div><div class="text-2xl font-bold tabular-nums text-amber-900 mt-1">${packMoney(totals.waitingOnline)}</div><p class="text-xs text-amber-900 mt-1">Cari satış kaydı bulunmayan veya ilk/son cari satış tarihinin dışındaki online satışlar. Kesin ödenmemiş alacak değildir.</p></div>
+        </div>
+        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
           ${kpi("Restoran sipariş toplamı",totals.total,"text-blue-700","Teslim edilen tüm paketler")}
           ${kpi("Cari net",totals.net,"text-teal-700","Alacak − borç (ekstre)")}
           ${kpi("Net e-stopaj",totals.stopaj,"text-slate-700","Borç − alacak; farklara dahil değil")}
           ${kpi("Kıyas cari neti",totals.comparisonNet,"text-teal-700","Cari net + net e-stopaj")}
-          ${kpi("Ham fark",totals.raw,totals.raw>0?"text-rose-700":"text-emerald-700","Tüm sipariş − kıyas cari neti")}
-          ${kpi("Eşleşen online fark",totals.matched,totals.matched>0?"text-rose-700":"text-emerald-700","Online − kıyas cari neti (eşleşen gün/platform)")}
+          ${kpi("Ham fark (bilgi amaçlı)",totals.raw,"text-slate-500","Tüm sipariş − kıyas cari neti; ana kontrol değildir")}
         </div>
-        <p class="text-xs text-slate-500">Her iki fark hesabında e-stopaj (stopaj iadesi dahil) hariç tutulur. Gelir ve gider kayıtlarına hiçbir aktarım yapılmaz. Ham fark, kapıda tahsilatları ve henüz cariye yansımamış satışları da içerir; doğrudan tahsil edilecek alacak değildir. Eşleşen online fark yalnızca her platformun ilk ve son cari satış tarihi ile sipariş dosyasının kesiştiği günleri kapsar; kapsam içindeki eksik hareketler farkta gösterilir. Karşılaştırma dışında kalan online: <b>${packMoney(totals.unmatchedOnline)}</b>. Diğer ödeme tipleri: <b>${packMoney(totals.unknown)}</b>.</p>
+        <p class="text-xs text-slate-500">Önce <b>Kontrol farkı (eşleşen)</b> sütununu inceleyin, ardından cari kaydı beklenen satışları kontrol edin. Her iki fark hesabında e-stopaj hariçtir; ham fark kapıda ve diğer ödemeleri de içerdiğinden yalnız bilgi amaçlıdır. Eşleşen fark, ilk/son cari satış ile sipariş dosyasının kesiştiği günleri kapsar; kapsamdaki eksik hareketler farka dahildir. Diğer kıyas dışı online (belirsiz ödeme tipi vb.): <b>${packMoney(totals.otherUnmatchedOnline)}</b>. Sınıflandırılmamış ödeme tutarı: <b>${packMoney(totals.unknown)}</b>. “—” karşılaştırma yapılamadı demektir, sıfır fark değildir.</p>
       </section>
-      <section class="bg-white rounded-xl border border-slate-200 p-4 space-y-3"><h3 class="font-bold text-sm">Platform özeti · seçili dönem</h3><div class="overflow-x-auto"><table class="w-full text-xs text-left"><thead class="bg-slate-100 text-slate-600">${tableHead}</thead><tbody class="divide-y divide-slate-100">${v.platforms.map(r=>tableRow(r.label,r,report.lastSale[r.label]?"Son cari satış: "+shortDate(report.lastSale[r.label]):"Cari satış yok")).join("")||'<tr><td colspan="13" class="p-3 text-slate-400">Kayıt bulunamadı.</td></tr>'}</tbody><tfoot class="bg-slate-100 font-semibold">${tableRow("TOPLAM",totals,totals.unmatchedCount+" kontrol dışı gün/platform")}</tfoot></table></div></section>
+      <section class="bg-white rounded-xl border border-slate-200 p-4 space-y-3"><h3 class="font-bold text-sm">Platform özeti · seçili dönem</h3><p class="text-xs text-slate-500">Cari kayıt bekleme süreleri tüm arşivdeki son sipariş tarihine (${shortDate(report.end)}) göre takvim günü olarak gösterilir; ödeme vadesi değildir.</p><div class="overflow-x-auto"><table class="w-full text-xs text-left"><thead class="bg-slate-100 text-slate-600">${tableHead}</thead><tbody class="divide-y divide-slate-100">${v.platforms.map(r=>tableRow(r.label,r,packCariStatusLabel(r.label,report),"",packCariStatusLabel(r.label,report))).join("")||'<tr><td colspan="15" class="p-3 text-slate-400">Kayıt bulunamadı.</td></tr>'}</tbody><tfoot class="bg-slate-100 font-semibold">${tableRow("TOPLAM",totals,totals.unmatchedCount+" kontrol dışı gün/platform")}</tfoot></table></div></section>
       <section class="bg-white rounded-xl border border-slate-200 p-4 space-y-3"><h3 class="font-bold text-sm">Günlük mutabakat</h3><div class="overflow-x-auto"><table class="w-full text-xs text-left"><thead class="bg-slate-100 text-slate-600">${tableHead}</thead><tbody class="divide-y divide-slate-100">
         ${packageDetail==="platform"?v.rows.map(r=>tableRow(shortDate(r.date)+" · "+r.platform,r,r.status)).join(""):v.daily.map(r=>tableRow(shortDate(r.label),r,[r.unmatchedCount?r.unmatchedCount+" platform kapsam dışı":"",r.missingCount?r.missingCount+" eksik satır (kapsam içinde)":""] .filter(Boolean).join(" · ")||"Karşılaştırılabilir")).join("")}
-        ${!v.rows.length?'<tr><td colspan="13" class="p-3 text-slate-400">Bu filtrede kayıt bulunamadı.</td></tr>':""}
-        </tbody><tfoot class="bg-slate-800 text-white">${tableRow("GENEL TOPLAM",totals,"","pack-total-row")}</tfoot></table></div></section>
+        ${!v.rows.length?'<tr><td colspan="15" class="p-3 text-slate-400">Bu filtrede kayıt bulunamadı.</td></tr>':""}
+        </tbody><tfoot class="bg-slate-100 font-semibold">${tableRow("GENEL TOPLAM",totals,"")}</tfoot></table></div></section>
       ${renderPackageAudit(report,draft)}
       <section class="bg-white rounded-xl border border-slate-200 p-4 space-y-2"><h3 class="font-bold text-sm">Dosya kontrolü ve ayrı tutulan işlemler</h3>
         <p class="text-xs text-slate-600 break-words">Sipariş: ${report.orderFiles.map(esc).join(" · ")}<br>Cari: ${report.cariFiles.map(esc).join(" · ")}</p>
@@ -1396,15 +1418,15 @@
     }
     async function exportPackageExcel(){
       const report=currentPackage();if(!packStopajReady(report))return;
-      const v=packView(report),toRow=(label,r,status)=>[label,r.total/100,r.door/100,r.online/100,r.unknown/100,r.credits/100,r.debits/100,r.net/100,r.stopaj/100,r.comparisonNet/100,r.raw/100,r.matched===null?null:r.matched/100,status];
+      const v=packView(report),toRow=(label,r,status)=>[label,...packColumns.map(([key])=>r[key]===null?null:r[key]/100),status];
       try{
         await loadImportScript("https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js","XLSX");
         const wb=XLSX.utils.book_new(),head=["Tarih / Platform",...packHeaders,"Durum"];
         const add=(name,rows)=>{const ws=XLSX.utils.aoa_to_sheet(rows);ws["!cols"]=[{wch:38},...Array.from({length:packHeaders.length},()=>({wch:23})),{wch:34}];XLSX.utils.book_append_sheet(wb,ws,name);};
-        add("Platform özeti",[head,...v.platforms.map(r=>toRow(r.label,r,"Son cari satış: "+shortDate(report.lastSale[r.label]))),toRow("TOPLAM",v.total,"")]);
+        add("Platform özeti",[head,...v.platforms.map(r=>toRow(r.label,r,packCariStatusLabel(r.label,report))),toRow("TOPLAM",v.total,"")]);
         add("Günlük toplam",[head,...v.daily.map(r=>toRow(r.label,r,r.unmatchedCount+" platform kontrol dışı")),toRow("TOPLAM",v.total,"")]);
         add("Gün ve platform",[head,...v.rows.map(r=>toRow(r.date+" · "+r.platform,r,r.status)),toRow("TOPLAM",v.total,"")]);
-        add("Hesap yöntemi",[["Dönem",packageStart+" – "+packageEnd],["Net e-stopaj","Stopaj borç − stopaj alacak; yalnız paket raporunda gösterilir"],["Kıyas cari neti","Cari alacak − cari borç + net e-stopaj"],["Ham fark","Tüm teslim edilen sipariş − kıyas cari neti"],["Online fark","Online sipariş − kıyas cari neti; yalnızca ilk/son cari satış ve sipariş kapsamı içindeki günler, belirsiz ödeme tipleri hariç"],["Pozitif fark","Sipariş kaydı cari netten büyük; tahsil edilecek kesin tutar değildir"],["Cari tarih","Açıklamadaki işlem tarihi; tarihsiz ve ortak bedeller ayrı tutulur"]]);
+        add("Hesap yöntemi",[["Dönem",packageStart+" – "+packageEnd],["Net e-stopaj","Stopaj borç − stopaj alacak; yalnız paket raporunda gösterilir"],["Kıyas cari neti","Cari alacak − cari borç + net e-stopaj"],["Ham fark (bilgi amaçlı)","Tüm teslim edilen sipariş − kıyas cari neti; ana kontrol değildir"],["Kontrol farkı (eşleşen)","Ana gösterge: online sipariş − kıyas cari neti; yalnızca ilk/son cari satış ve sipariş kapsamı içindeki günler, belirsiz ödeme tipleri hariç. İade ve düzeltmeler doğrulanmalıdır."],["Cari kaydı beklenen online","Cari satış kaydı yok veya ilk/son cari satış tarihinin dışındaki online satış. Kesin ödenmemiş alacak değildir."],["Diğer kıyas dışı online","Başka nedenle eşleşmeyen online satış (ör. belirsiz ödeme tipi)"],["Bekleme süresi","Son sipariş tarihi "+shortDate(report.end)+" itibarıyla takvim günü; ödeme vadesi değildir. Cari satış olmayan platformlarda ilk online satıştan itibaren."],["Boş kontrol farkı","Karşılaştırma yapılamadı; sıfır fark değildir."],["Pozitif fark","Sipariş kaydı cari netten büyük; tahsil edilecek kesin tutar değildir"],["Cari tarih","Açıklamadaki işlem tarihi; tarihsiz ve ortak bedeller ayrı tutulur"]]);
         add("Ayrı cari hareketler",[["Kayıt tarihi","Platform","Tür","Açıklama","Borç","Alacak"],...report.adjustments.map(a=>[a.post,a.platform,a.kind,a.desc,a.debits/100,a.credits/100])]);
         let checks=packAvailableChecks(report);
         if(report.ledgerVersion&&!checks)checks=buildPackageIssues(await packDecodeLedger(report),report);
@@ -2805,95 +2827,4 @@
               p.status = "Ödendi";
               s.expenses.push({
                 id: "e_" + Date.now(),
-                date: todayStr(),
-                category: p.category || "Diğer Giderler",
-                desc: "Planlı Ödeme: " + p.title,
-                partner: activePartner,
-                amount: Number(p.amount) || 0
-              });
-            }
-          });
-        });
-      });
-
-      document.querySelectorAll("[data-del-pay]").forEach(btn => {
-        btn.addEventListener("click", () => {
-          updateAndSync(s => { s.scheduledPayments = s.scheduledPayments.filter(x => x.id !== btn.dataset.delPay); });
-        });
-      });
-
-      const capForm = document.getElementById("capForm");
-      if (capForm) capForm.addEventListener("submit", e => {
-        e.preventDefault();
-        const fd = new FormData(capForm);
-        const targetPartner = fd.get("partner");
-        const type = fd.get("type");
-        const desc = fd.get("desc");
-        const date = fd.get("date");
-        const rawAmt = Number(fd.get("amount")) || 0;
-        updateAndSync(s => {
-          if (targetPartner === "ALL_4") {
-            const share = rawAmt / 4;
-            s.partners.forEach((p, idx) => {
-              s.capitalMovements.push({
-                id: "c_" + Date.now() + "_" + idx,
-                date,
-                partner: p.id,
-                type,
-                desc: (desc || "4 Ortak Eşit İşlem") + " (4'e bölündü)",
-                amount: share
-              });
-            });
-          } else {
-            s.capitalMovements.push({
-              id: "c_" + Date.now(),
-              date,
-              partner: targetPartner,
-              type,
-              desc,
-              amount: rawAmt
-            });
-          }
-        });
-      });
-
-      document.querySelectorAll("[data-del-cap]").forEach(btn => {
-        btn.addEventListener("click", () => {
-          updateAndSync(s => { s.capitalMovements = s.capitalMovements.filter(x => x.id !== btn.dataset.delCap); });
-        });
-      });
-
-      document.querySelectorAll(".p-edit").forEach(inp => {
-        inp.addEventListener("change", () => {
-          const idx = Number(inp.dataset.pIdx);
-          const field = inp.dataset.pField;
-          updateAndSync(s => {
-            s.partners[idx][field] = field === "initialInvestment" ? (Number(inp.value) || 0) : inp.value;
-          });
-        });
-      });
-
-      const saveCloudBtn = document.getElementById("saveCloudBtn");
-      if (saveCloudBtn) {
-        saveCloudBtn.addEventListener("click", () => {
-          const roomVal = (document.getElementById("roomIdInput")?.value || "sirket-odasi-01").trim();
-          const fbVal = (document.getElementById("fbJsonInput")?.value || "").trim();
-          if(roomVal!==state.cloudConfig.roomId || fbVal!==state.cloudConfig.firebaseJson){packageOrders=[];packageCaris=[];resetPackagePreview();packageCheckCache={id:"",scope:"",checks:null,loading:false,error:""};packageNotice="";packageViewId="";state.packageReport=null;}
-          state.cloudConfig.roomId = roomVal || "sirket-odasi-01";
-          state.cloudConfig.firebaseJson = fbVal;
-          saveLocal();
-          connectCloudListener();
-        });
-      }
-    }
-
-    window.addEventListener("firebase-sdk-ready", () => {
-      connectCloudListener();
-      render();
-    });
-
-    connectCloudListener();
-    render();
-  </script>
-</body>
-</html>
+     
