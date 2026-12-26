@@ -114,10 +114,13 @@
     let state = loadState();
     let activePartner = localStorage.getItem("ortak_finans_active_partner") || "Ortak 1";
     let activeTab = "rapor";
-    let reportDate = todayStr();
-    let reportMonth = currentMonthStr();
-    let rangeStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().slice(0, 10);
-    let rangeEnd = todayStr();
+    // Rapor tarihlerini Türkiye takvimine göre tut; yerel gece yarısını UTC'ye
+    // çevirmek ayın ilk gününü bir önceki güne kaydırabiliyordu.
+    const reportToday = new Intl.DateTimeFormat("sv-SE", {timeZone:"Europe/Istanbul", year:"numeric", month:"2-digit", day:"2-digit"}).format(new Date());
+    let reportDate = reportToday;
+    let reportMonth = reportToday.slice(0,7);
+    let rangeStart = reportMonth + "-01";
+    let rangeEnd = reportToday;
     let syncStatus = "Yerel Mod";
     let cloudUnsub = null;
     let cloudApp = null;
@@ -312,6 +315,24 @@
       return { amount, tickets, average: tickets > 0 ? amount / tickets : 0 };
     }
 
+    // Ekran, kategori raporu ve Excel aynı gider kapsamını ve kuruş hesabını kullanır.
+    function expenseAmount(row) {
+      const n = Number(row.amount);
+      return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
+    }
+    function sumExpenses(rows) {
+      return rows.reduce((sum,e) => sum + Math.round(expenseAmount(e)*100), 0) / 100;
+    }
+    function getExpenseRows(start = null, end = null) {
+      if (start === null && end === null) return [...state.expenses];
+      if (!start || !end || start > end) return [];
+      return state.expenses.filter(e => !!e.date && e.date >= start && e.date <= end);
+    }
+    function getMonthlyExpenseRows(month) {
+      const bounds = calendarMonthBounds(month);
+      return bounds ? getExpenseRows(bounds.first,bounds.last) : [];
+    }
+
     function computeReport() {
       // Bütün ciro/fiş KPI'ları yalnızca bu satış kümesinden hesaplanır.
       // Sermaye, toplam gelir ile gelir-gider farkı için ayrı tutulur.
@@ -335,9 +356,9 @@
       const monthCapitalRows = capitalRows.filter(r => (r.date || "").startsWith(reportMonth));
       const monthlyCapital = sumRevenue(monthCapitalRows);
       const monthlySales = sumRevenue(monthRevs);
-      const monthExps = state.expenses.filter(e => (e.date || "").startsWith(reportMonth));
+      const monthExps = getMonthlyExpenseRows(reportMonth);
       const monthlyIncomeTotal = monthlySales + monthlyCapital;
-      const monthlyExp = monthExps.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+      const monthlyExp = sumExpenses(monthExps);
       const restaurantRev = monthRevs.filter(r => getRevenueSegment(r) === "Restoran Tarafı").reduce((s, r) => s + (Number(r.amount) || 0), 0);
       const deliveryRev = monthRevs.filter(r => getRevenueSegment(r) === "Paket Servis").reduce((s, r) => s + (Number(r.amount) || 0), 0);
       const unclassifiedRev = monthRevs.filter(r => getRevenueSegment(r) === "Belirtilmemiş").reduce((s, r) => s + (Number(r.amount) || 0), 0);
@@ -559,52 +580,103 @@
       });
     }
 
-    function csvCell(value) {
-      const raw = String(value ?? "");
-      const safe = typeof value === "string" && /^[\s]*[=+@-]/.test(raw) ? "'" + raw : raw;
-      const text = safe.replace(/"/g, '""');
-      return `"${text}"`;
+    // Gerçek XLSX: tutarlar sayısal hücrelerdir; Excel'in 3.45 gibi
+    // değerleri tarih olarak algılaması veya binlik ayırıcıyla karıştırması önlenir.
+    function addExcelSheet(wb, name, headers, rows, widths) {
+      const ws = XLSX.utils.aoa_to_sheet([headers,...rows]);
+      ws["!cols"] = headers.map((header,i) => ({wch: widths?.[i] || Math.max(16,Math.min(38,String(header).length+3))}));
+      if (rows.length) ws["!autofilter"] = {ref: XLSX.utils.encode_range({s:{r:0,c:0},e:{r:rows.length,c:headers.length-1}})};
+      headers.forEach((header,c) => {
+        if (!/\(TL\)/.test(header)) return;
+        for(let r=1;r<=rows.length;r++){
+          const cell=ws[XLSX.utils.encode_cell({r,c})];
+          if(cell?.t==="n")cell.z="#,##0.00";
+        }
+      });
+      XLSX.utils.book_append_sheet(wb,ws,name);
+      return ws;
     }
-
+    function addExcelSummary(wb, rows) {
+      const ws=XLSX.utils.aoa_to_sheet([["Kontrol","Değer"],...rows]);
+      ws["!cols"]=[{wch:43},{wch:40}];
+      rows.forEach((row,i)=>{
+        const cell=ws[XLSX.utils.encode_cell({r:i+1,c:1})];
+        if(cell?.t==="n" && /\(TL\)/.test(row[0]))cell.z="#,##0.00";
+      });
+      XLSX.utils.book_append_sheet(wb,ws,"Kontrol özeti");
+    }
+    async function downloadWorkbook(filename, build) {
+      try {
+        await loadImportScript("https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js","XLSX");
+        const wb=XLSX.utils.book_new();
+        build(wb);
+        XLSX.writeFile(wb,filename.endsWith(".xlsx")?filename:filename+".xlsx");
+      } catch(e) {
+        alert("Excel dosyası oluşturulamadı: "+(e.message||e)+". İnternet bağlantınızı kontrol edip tekrar deneyin.");
+      }
+    }
     function downloadExcel(filename, headers, rows) {
-      const csv = [headers, ...rows].map(row => row.map(csvCell).join(";")).join("\r\n");
-      const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8;" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename.endsWith(".csv") ? filename : filename + ".csv";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      return downloadWorkbook(filename, wb=>addExcelSheet(wb,"Kayıtlar",headers,rows));
     }
 
     function exportRevenueExcel() {
       const rows = salesRevenueRows().sort((a,b) => (a.date || "").localeCompare(b.date || ""));
-      downloadExcel("ciro_kayitlari", ["Tarih", "Ciro Türü", "Kanal", "Açıklama", "Fiş Adedi", "Giren Ortak", "Tutar (TL)"],
+      return downloadExcel("ciro_kayitlari", ["Tarih", "Ciro Türü", "Kanal", "Açıklama", "Fiş Adedi", "Giren Ortak", "Tutar (TL)"],
         rows.map(r => [r.date, getRevenueSegment(r), r.channel || "", r.desc || "", Number(r.ticketCount) || 0, r.partner || "", Number(r.amount) || 0]));
     }
 
     function exportCapitalExcel() {
       const rows = capitalRevenueRows().sort((a,b) => (a.date || "").localeCompare(b.date || ""));
-      downloadExcel("sermaye_odemeleri", ["Tarih", "Kayıt Türü", "Kanal", "Açıklama", "Ödemeyi Yapan Ortak", "Sermaye Tutarı (TL)"],
+      return downloadExcel("sermaye_odemeleri", ["Tarih", "Kayıt Türü", "Kanal", "Açıklama", "Ödemeyi Yapan Ortak", "Sermaye Tutarı (TL)"],
         rows.map(r => [r.date, CAPITAL_SEGMENT, r.channel || "", r.desc || "", r.partner || "", Number(r.amount) || 0]));
     }
 
+    const EXPENSE_HEADERS = ["Tarih", "Kategori", "Açıklama", "Giren Ortak", "Tutar (TL)", "Kaynak", "Ekstre Referansı"];
+    function expenseExcelRows(rows) {
+      return [...rows].sort((a,b)=>(a.date||"").localeCompare(b.date||"")).map(e=>[e.date||"",e.category||"",e.desc||"",e.partner||"",expenseAmount(e),IMPORT_SOURCES[e.importSource]||"Manuel",e.importRef||""]);
+    }
+    function addExpenseSheet(wb, rows) {
+      return addExcelSheet(wb,"Gider kayıtları",EXPENSE_HEADERS,rows,[14,25,65,18,22,18,55]);
+    }
+    function expenseExportSnapshot(rows,scope,start=null,end=null) {
+      const detail=expenseExcelRows(rows);
+      const dates=detail.map(r=>r[0]).filter(Boolean);
+      const total=sumExpenses(rows);
+      return {detail,total,summary:[["Kapsam",scope],["Başlangıç",start||dates[0]||"—"],["Bitiş",end||dates[dates.length-1]||"—"],["Gider kayıt adedi",detail.length],["Toplam gider (TL)",total]]};
+    }
+    function exportExpenseScope(rows,scope,filename,start=null,end=null) {
+      const snapshot=expenseExportSnapshot(rows,scope,start,end);
+      return downloadWorkbook(filename,wb=>{
+        addExcelSummary(wb,snapshot.summary);
+        addExpenseSheet(wb,snapshot.detail);
+      });
+    }
     function exportExpenseExcel() {
-      const rows = [...state.expenses].sort((a,b) => (a.date || "").localeCompare(b.date || ""));
-      downloadExcel("gider_kayitlari", ["Tarih", "Kategori", "Açıklama", "Giren Ortak", "Tutar (TL)", "Kaynak", "Ekstre Referansı"],
-        rows.map(e => [e.date, e.category || "", e.desc || "", e.partner || "", Number(e.amount) || 0, IMPORT_SOURCES[e.importSource] || "Manuel", e.importRef || ""]));
+      return exportExpenseScope(getExpenseRows(),"Tüm gider kayıtları (tarih filtresi yok)","gider_kayitlari_tumu");
+    }
+    function exportMonthlyExpenseExcel() {
+      const month=reportMonth,bounds=calendarMonthBounds(month);
+      if(!bounds)return;
+      return exportExpenseScope(getMonthlyExpenseRows(month),"Seçili rapor ayı","gider_kayitlari_"+month,bounds.first,bounds.last);
+    }
+    function exportRangeExpenseExcel() {
+      const start=rangeStart,end=rangeEnd;
+      return exportExpenseScope(getExpenseRows(start,end),"Seçili rapor tarih aralığı","gider_kayitlari_"+start+"_"+end,start,end);
     }
 
-    function getRangeReportRows() {
-      if (!rangeStart || !rangeEnd || rangeStart > rangeEnd) return [];
+    function getRangeReportRows(start=rangeStart,end=rangeEnd,expenseRows=getExpenseRows(start,end)) {
+      if (!start || !end || start > end) return [];
       const dates = [];
-      const cursor = new Date(rangeStart + "T12:00:00");
-      const last = new Date(rangeEnd + "T12:00:00");
+      const cursor = new Date(start + "T12:00:00Z");
+      const last = new Date(end + "T12:00:00Z");
       while (cursor <= last) {
         dates.push(cursor.toISOString().slice(0, 10));
-        cursor.setDate(cursor.getDate() + 1);
+        cursor.setUTCDate(cursor.getUTCDate() + 1);
+      }
+      const expensesByDay=new Map();
+      for(const e of expenseRows){
+        if(!expensesByDay.has(e.date))expensesByDay.set(e.date,[]);
+        expensesByDay.get(e.date).push(e);
       }
       const result = dates.map(date => {
         const allDay = state.revenues.filter(r => r.date === date);
@@ -616,7 +688,8 @@
         const tickets = arr => arr.reduce((a, r) => a + (Number(r.ticketCount) || 0), 0);
         const restAmount = sum(restaurant), packAmount = sum(delivery), sales = sum(day), incomeTotal = sales+capital;
         const restTickets = tickets(restaurant), packTickets = tickets(delivery), totalTickets = tickets(day);
-        return { date, restaurant: restAmount, delivery: packAmount, sales, capital, incomeTotal, restTickets, packTickets, tickets: totalTickets, average: totalTickets ? sales / totalTickets : 0 };
+        const dayExpenses=expensesByDay.get(date)||[],expenseTotal=sumExpenses(dayExpenses);
+        return { date, restaurant: restAmount, delivery: packAmount, sales, capital, incomeTotal, restTickets, packTickets, tickets: totalTickets, average: totalTickets ? sales / totalTickets : 0, expenseTotal, expenseCount:dayExpenses.length, net:incomeTotal-expenseTotal };
       });
       return result;
     }
@@ -627,17 +700,16 @@
       const inRange = row => valid && !!row.date && row.date >= start && row.date <= end;
       const sales = sumRevenue(salesRevenueRows().filter(inRange));
       const amounts = new Map(EXP_CATEGORIES.map(category => [category, 0]));
-      const expenseRows = state.expenses.filter(inRange);
+      const expenseRows = getExpenseRows(start,end);
       for (const row of expenseRows) {
         const category = String(row.category || "").trim() || "Diğer Giderler";
-        const amount = Number(row.amount);
-        amounts.set(category, (amounts.get(category) || 0) + (Number.isFinite(amount) ? amount : 0));
+        amounts.set(category, (amounts.get(category) || 0) + Math.round(expenseAmount(row)*100));
       }
       const ratio = amount => sales > 0 ? amount / sales * 100 : null;
       const categories = [...amounts.entries()]
-        .map(([category, amount]) => ({ category, amount, percent: ratio(amount) }))
+        .map(([category, amount]) => ({ category, amount:amount/100, percent: ratio(amount/100) }))
         .sort((a, b) => b.amount - a.amount);
-      const total = categories.reduce((sum, row) => sum + row.amount, 0);
+      const total = sumExpenses(expenseRows);
       return { valid, sales, total, percent: ratio(total), categories, entryCount: expenseRows.length };
     }
 
@@ -691,10 +763,18 @@
     }
 
     function exportReportExcel() {
-      const rows = getRangeReportRows();
-      downloadExcel(`ciro_raporu_${rangeStart}_${rangeEnd}`,
-        ["Tarih", "Restoran Cirosu (TL)", "Paket Servis Cirosu (TL)", "Satış Cirosu (TL)", "Sermaye Ödemesi (TL)", "Toplam Gelir (TL)", "Restoran Fiş", "Paket Servis Fiş", "Toplam Fiş", "Fiş Başı Ortalama (TL)"],
-        rows.map(r => [r.date, r.restaurant, r.delivery, r.sales, r.capital, r.incomeTotal, r.restTickets, r.packTickets, r.tickets, r.average]));
+      const start=rangeStart,end=rangeEnd,expenseRows=getExpenseRows(start,end);
+      const rows=getRangeReportRows(start,end,expenseRows);
+      const snapshot=expenseExportSnapshot(expenseRows,"Seçili rapor tarih aralığı",start,end);
+      const sum=key=>rows.reduce((a,r)=>a+r[key],0);
+      const summary=[...snapshot.summary,["Satış cirosu (TL)",sum("sales")],["Sermaye (TL)",sum("capital")],["Toplam gelir (TL)",sum("incomeTotal")],["Gelir − gider (TL)",sum("incomeTotal")-snapshot.total]];
+      const headers=["Tarih","Restoran Cirosu (TL)","Paket Servis Cirosu (TL)","Satış Cirosu (TL)","Sermaye Ödemesi (TL)","Toplam Gelir (TL)","Restoran Fiş","Paket Servis Fiş","Toplam Fiş","Fiş Başı Ortalama (TL)","Toplam Gider (TL)","Gider Kayıt Adedi","Gelir − Gider (TL)"];
+      const detail=rows.map(r=>[r.date,r.restaurant,r.delivery,r.sales,r.capital,r.incomeTotal,r.restTickets,r.packTickets,r.tickets,r.average,r.expenseTotal,r.expenseCount,r.net]);
+      return downloadWorkbook(`gelir_gider_raporu_${start}_${end}`,wb=>{
+        addExcelSummary(wb,summary);
+        addExcelSheet(wb,"Günlük gelir ve gider",headers,detail);
+        addExpenseSheet(wb,snapshot.detail);
+      });
     }
 
     // Aylık takvim: ayın bütün günleri Pazartesi–Pazar sütunlarında yer alır.
@@ -1590,7 +1670,8 @@
           <div class="bg-white rounded-xl border border-slate-200 p-4">
             <div class="text-xs font-semibold text-slate-500">TOPLAM GİDER (${reportMonth})</div>
             <div class="text-2xl font-bold text-rose-700 mt-1 tabular-nums">${fmtTL(rep.monthlyExp)}</div>
-            <div class="text-xs text-slate-500 mt-2">Seçili ay gider kayıtları toplamı</div>
+            <div class="text-xs text-slate-500 mt-2">Seçili ay · ${rep.monthExps.length} gider kaydı</div>
+            <button id="exportMonthlyExpenseBtn" type="button" class="mt-2 text-xs font-semibold text-emerald-700 hover:underline">Bu ayın giderlerini Excel'e aktar</button>
           </div>
           <div class="bg-white rounded-xl border border-slate-200 p-4">
             <div class="text-xs font-semibold text-slate-500">ARADAKİ FARK (SERMAYE DAHİL)</div>
@@ -1652,7 +1733,10 @@
               <h2 class="text-sm font-bold text-slate-800">Tarih Aralığına Göre Ciro Raporu</h2>
               <p class="text-xs text-slate-500">Başlangıç ve bitiş tarihini seçerek her günün satış cirosunu, sermaye ödemesini ve toplam gelirini inceleyin.</p>
             </div>
-            <button id="exportReportBtn" type="button" class="bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-3 py-2 text-xs font-semibold">Excel'e Aktar</button>
+            <div class="flex flex-wrap gap-2">
+              <button id="exportRangeExpenseBtn" type="button" class="border border-emerald-700 text-emerald-800 hover:bg-emerald-50 rounded-lg px-3 py-2 text-xs font-semibold">Bu aralığın giderleri (.xlsx)</button>
+              <button id="exportReportBtn" type="button" class="bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-3 py-2 text-xs font-semibold">Gelir + Gider Raporu (.xlsx)</button>
+            </div>
           </div>
           <div class="flex flex-wrap gap-3 items-end">
             <div><label class="block text-xs font-semibold text-slate-500 mb-1">Başlangıç</label><input id="rangeStartInput" type="date" value="${rangeStart}" class="border border-slate-300 rounded-lg px-3 py-1.5 text-sm" /></div>
@@ -1668,8 +1752,8 @@
             const ticketedRevenue = rows.filter(r => r.tickets > 0).reduce((a,r) => a+r.sales, 0);
             const ticketedCount = rows.filter(r => r.tickets > 0).reduce((a,r) => a+r.tickets, 0);
             const rangeAverageTicket = ticketedCount > 0 ? ticketedRevenue / ticketedCount : 0;
-            const rangeExpenses = state.expenses.filter(e => e.date >= rangeStart && e.date <= rangeEnd);
-            const expenseTotal = rangeExpenses.reduce((a,e) => a + (Number(e.amount)||0), 0);
+            const rangeExpenses = getExpenseRows(rangeStart,rangeEnd);
+            const expenseTotal = sumExpenses(rangeExpenses);
             const netTotal = total - expenseTotal;
             return `<div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
               <div class="bg-teal-50 rounded-lg p-3"><div class="text-slate-600">Toplam Gelir (Ciro + Sermaye)</div><b class="text-base">${fmtTL(total)}</b></div>
@@ -1677,7 +1761,7 @@
               <div class="bg-indigo-50 rounded-lg p-3"><div class="text-indigo-700">Sermaye Ödemeleri</div><b class="text-base">${fmtTL(capital)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Restoran</div><b class="text-base text-teal-700">${fmtTL(restaurant)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Paket Servis</div><b class="text-base text-blue-700">${fmtTL(delivery)}</b></div>
-              <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Gider</div><b class="text-base text-rose-700">${fmtTL(expenseTotal)}</b></div>
+              <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Gider</div><b class="text-base text-rose-700">${fmtTL(expenseTotal)}</b><div class="text-slate-500">${rangeExpenses.length} gider kaydı</div></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Gelir − Gider</div><b class="text-base ${netTotal >= 0 ? "text-emerald-700" : "text-rose-700"}">${fmtTL(netTotal)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Fiş / Fiş Başı</div><b class="text-base">${tickets.toLocaleString("tr-TR")} / ${ticketedCount ? fmtTL(rangeAverageTicket) : "—"}</b></div>
             </div>
@@ -2319,7 +2403,7 @@
       for(const id of selectedExpenseIds)if(!liveIds.has(id))selectedExpenseIds.delete(id);
       return rows;
     }
-    const expenseSelectionTotal=rows=>rows.reduce((a,e)=>a+(Number(e.amount)||0),0);
+    const expenseSelectionTotal=rows=>sumExpenses(rows);
     function deleteExpenseRows(s,confirmed){
       const originals=new Map(confirmed.map(e=>[String(e.id),e]));
       const rows=s.expenses.filter(e=>originals.has(String(e.id)));
@@ -2514,11 +2598,11 @@
         ${renderExpenseEdit()}
         <div class="bg-white rounded-xl border border-slate-200 p-3 space-y-2">
           <div class="flex flex-wrap gap-2 items-center justify-between">
-            <div><h2 class="font-bold text-sm text-slate-800">Gider kayıtları</h2><p id="expenseSelectedSummary" aria-live="polite" class="text-xs text-slate-600 mt-1">${selected.length} / ${state.expenses.length} seçili · ${fmtTL(expenseSelectionTotal(selected))}</p></div>
+            <div><h2 class="font-bold text-sm text-slate-800">Tüm gider kayıtları</h2><p class="text-xs text-rose-700 font-semibold mt-1">Tüm tarihler · ${state.expenses.length} kayıt · Toplam: ${fmtTL(sumExpenses(getExpenseRows()))}</p><p id="expenseSelectedSummary" aria-live="polite" class="text-xs text-slate-600 mt-1">${selected.length} / ${state.expenses.length} seçili · ${fmtTL(expenseSelectionTotal(selected))}</p></div>
             <div class="flex flex-wrap gap-2 items-center">
               <button id="clearExpenseSelection" type="button" ${selectionDisabled} class="border border-slate-300 rounded-lg px-3 py-2 text-xs font-semibold disabled:opacity-40">Seçimi Kaldır</button>
               <button id="deleteSelectedExpenses" type="button" ${selectionDisabled} class="bg-rose-700 hover:bg-rose-800 disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-lg px-3 py-2 text-xs font-semibold">${expenseDeleteBusy?"Siliniyor…":"Seçilenleri Sil"}</button>
-              <button id="exportExpenseBtn" type="button" class="bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-3 py-2 text-xs font-semibold">Gider Kayıtlarını Excel'e Aktar</button>
+              <button id="exportExpenseBtn" type="button" class="bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg px-3 py-2 text-xs font-semibold">Tüm giderleri Excel'e aktar (.xlsx)</button>
             </div>
           </div>
           ${expenseDeleteNotice?`<div role="status" class="rounded-lg border p-2 text-xs ${expenseDeleteError?"bg-rose-50 text-rose-800 border-rose-200":"bg-slate-50 text-slate-700 border-slate-200"}">${esc(expenseDeleteNotice)}</div>`:""}
@@ -2747,6 +2831,8 @@
       if (exportCapitalBtn) exportCapitalBtn.addEventListener("click", exportCapitalExcel);
       const exportExpenseBtn = document.getElementById("exportExpenseBtn");
       if (exportExpenseBtn) exportExpenseBtn.addEventListener("click", exportExpenseExcel);
+      document.getElementById("exportMonthlyExpenseBtn")?.addEventListener("click",exportMonthlyExpenseExcel);
+      document.getElementById("exportRangeExpenseBtn")?.addEventListener("click",exportRangeExpenseExcel);
 
       const revForm = document.getElementById("revForm");
       if (revForm) revForm.addEventListener("submit", e => {
