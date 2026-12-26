@@ -804,7 +804,7 @@
     const packCash=v=>/kapida|^nakit$/.test(norm(v));
     const packOnline=v=>/online|internetten|trendyol go|cuzdan odeme|vodafone mobil/.test(norm(v));
     const packMoney=n=>fmtTL(n/100);
-    const packEmpty=()=>({orders:0,total:0,door:0,online:0,unknown:0,credits:0,debits:0,salesCredits:0,cariCount:0});
+    const packEmpty=()=>({orders:0,total:0,door:0,online:0,unknown:0,credits:0,debits:0,salesCredits:0,cariCount:0,stopaj:0});
     const packFields=Object.keys(packEmpty());
     const packAdd=(target,row)=>{for(const k of packFields)target[k]+=(Number(row[k])||0);return target;};
     const packKey=(date,platform)=>JSON.stringify([date,platform]);
@@ -1019,6 +1019,7 @@
           adjustments.push({post,platform,kind:!date&&kind!=="Dağıtılamayan hizmet/komisyon"?"Satış günü yok · "+kind:kind,desc,debits,credits});continue;
         }
         const v=day(date,platform);v.credits+=credits;v.debits+=debits;v.cariCount++;stats.cariRows++;
+        if(kind==="Stopaj")v.stopaj+=debits-credits;
         if(kind==="Satış"){v.salesCredits+=credits;if(!lastSale[platform]||date>lastSale[platform])lastSale[platform]=date;if(!firstSale[platform]||date<firstSale[platform])firstSale[platform]=date;}
       }
       dates.sort();cariDates.sort();
@@ -1045,12 +1046,12 @@
         const list=refundCandidates.get(dup)||[];list.push(r);refundCandidates.set(dup,list);
       }
       for(const r of report.rows){
-        const net=r.credits-r.debits,status=packStatus(r,report),missing=r.online>0&&r.salesCredits===0;
+        const net=r.credits-r.debits+(r.stopaj||0),status=packStatus(r,report),missing=r.online>0&&r.salesCredits===0;
         if(missing||r.online!==net&&(r.online>0||r.cariCount>0)||r.cariCount&&!r.orders){
           const waiting=r.date>(report.lastSale[r.platform]||"")||!report.firstSale[r.platform];
           const title=missing?(waiting?"Cari satış kaydı bekleniyor":"Cari satış satırı eksik olabilir"):!r.orders&&r.cariCount?"Cari hareket var, teslim edilen sipariş kaydı yok":"Online sipariş / cari net farkı";
-          add(["daily",r.date,r.platform,r.online,r.credits,r.debits,r.salesCredits,r.orders,status],{date:r.date,platform:r.platform,category:"Cari satış / ciro farkı",title,level:missing&&waiting?"Beklemede":"İncele",ref:"Gün / platform toplamı",amount:"Online "+packMoney(r.online)+" · Cari satış "+packMoney(r.salesCredits)+" · Cari net "+packMoney(net),
-            detail:"Online – cari net: "+packMoney(r.online-net)+". "+status+". Platformun ödeme takvimi, borç/alacak ve kesintilerini kontrol edin; kesin sipariş veya tahsilat eşleşmesi değildir.",source:"Günlük mutabakat"});
+          add(["daily",r.date,r.platform,r.online,r.credits,r.debits,r.salesCredits,r.orders,status,...(r.stopaj?[r.stopaj]:[])],{date:r.date,platform:r.platform,category:"Cari satış / ciro farkı",title,level:missing&&waiting?"Beklemede":"İncele",ref:"Gün / platform toplamı",amount:"Online "+packMoney(r.online)+" · Cari satış "+packMoney(r.salesCredits)+" · Kıyas cari neti "+packMoney(net),
+            detail:"Online – stopaj hariç cari net: "+packMoney(r.online-net)+". "+status+". Platformun ödeme takvimi, borç/alacak ve kesintilerini kontrol edin; kesin sipariş veya tahsilat eşleşmesi değildir.",source:"Günlük mutabakat"});
         }
         if(r.unknown){
           add(["payment",r.date,r.platform,r.unknown],{date:r.date,platform:r.platform,category:"Diğer kontrol",title:"Ödeme tipi sınıflandırılamadı",level:"İncele",ref:"Gün / platform toplamı",amount:packMoney(r.unknown),detail:"Online veya kapıda olarak ayrılmayan tutarı sipariş sisteminde kontrol edin.",source:"Sipariş sistemi"});
@@ -1068,7 +1069,7 @@
         const category=reverse?"İade / iptal":["İndirim","Stopaj","Dağıtılamayan hizmet/komisyon"].includes(r.kind)?"İndirim / stopaj / komisyon":"Diğer kontrol";
         let detail=(r.desc||"Açıklama yok")+" · Neden kodu: "+(r.code||"—")+" · Cari kayıt tarihi: "+shortDate(r.post)+". ";
         detail+=reverse?(context?"Aynı gün/platform sipariş sisteminde "+context.count+" iptal/iade, toplam "+packMoney(context.total)+". ":"Sipariş sisteminde aynı gün/platform iptal/iade satırı görünmüyor. ")+"Geç iade, kısmi iade veya yalnızca teslim edilmiş sipariş dışa aktarımı olabilir. Sipariş numarasıyla platformdan doğrulayın."
-          :"Ekstre açıklamasını, sözleşme/kesinti oranını veya ilgili belgeyi kontrol edin.";
+           :r.kind==="Stopaj"?"Stopaj hareketi paket farklarına dahil edilmez; ciro veya gider kayıtlarına aktarılmaz.":"Ekstre açıklamasını, sözleşme/kesinti oranını veya ilgili belgeyi kontrol edin.";
         add(["cari",r.key,packRecordSig(r),reverse?context?.count||0:0,reverse?context?.total||0:0],{date:packRecordDate(r),platform:r.platform||"Sınıflandırılamadı",category,title:reverse?"Cari "+r.kind.toLocaleLowerCase("tr-TR"):r.kind,level:"İncele",ref:packRef(r),amount:packRecordAmounts(r),detail,source:packSource(r)});
       }
       for(const [key,list] of refundCandidates)if(list.length>1){
@@ -1154,20 +1155,35 @@
       return "Karşılaştırılabilir";
     }
     function packCalculated(r,report){
-      const net=r.credits-r.debits,status=packStatus(r,report);
+      const net=r.credits-r.debits,comparisonNet=net+(r.stopaj||0),status=packStatus(r,report);
       // Ham fark daima gösterilir; karşılaştırılabilir fark ayrı tutulur.
       const comparable=status==="Karşılaştırılabilir"||status.endsWith("(kapsam içinde)");
-      return {...r,net,raw:r.total-net,status,matched:comparable?r.online-net:null,matchedOnline:comparable?r.online:0,matchedNet:comparable?net:0,unmatchedOnline:comparable?0:r.online};
+      return {...r,net,comparisonNet,raw:r.total-comparisonNet,status,matched:comparable?r.online-comparisonNet:null,matchedOnline:comparable?r.online:0,matchedNet:comparable?comparisonNet:0,unmatchedOnline:comparable?0:r.online};
     }
     function packTotals(rows){
       const total=packEmpty();let matchedOnline=0,matchedNet=0,unmatchedOnline=0,matchedCount=0,unmatchedCount=0,missingCount=0;
       for(const r of rows){packAdd(total,r);matchedOnline+=r.matchedOnline;matchedNet+=r.matchedNet;unmatchedOnline+=r.unmatchedOnline;if(r.matched===null)unmatchedCount++;else matchedCount++;if(r.status?.endsWith("(kapsam içinde)"))missingCount++;}
-      const net=total.credits-total.debits;
-      return {...total,net,raw:total.total-net,matched:matchedCount?matchedOnline-matchedNet:null,matchedOnline,matchedNet,unmatchedOnline,matchedCount,unmatchedCount,missingCount};
+      const net=total.credits-total.debits,comparisonNet=net+total.stopaj;
+      return {...total,net,comparisonNet,raw:total.total-comparisonNet,matched:matchedCount?matchedOnline-matchedNet:null,matchedOnline,matchedNet,unmatchedOnline,matchedCount,unmatchedCount,missingCount};
     }
     let packageOrders=[],packageCaris=[],packageDraft=null,packageDraftScope="",packageBaseId="",packageBusy=false,packageNotice="",packageError=false;
     let packageStart="",packageEnd="",packagePlatformFilter="all",packageDetail="daily",packageViewId="";
-    const currentPackage=()=>packageDraft&&packageDraftScope===roomScope()?packageDraft:(state.packageReport||null);
+    const packStopajReady=report=>!!report&&report.rows.every(r=>Number.isFinite(r.stopaj));
+    // Eski kaydedilmiş özetin stopaj alanlarını arşivden hesapla; bulut verisine dokunma.
+    function packRestoreStopaj(report,ledger){
+      if(packStopajReady(report))return report;
+      const amounts=new Map();
+      for(const r of ledger.caris)if(r.kind==="Stopaj"&&r.date&&r.platform&&r.platform!=="Ortak platform komisyonu"){
+        const key=packKey(r.date,r.platform);amounts.set(key,(amounts.get(key)||0)+r.debits-r.credits);
+      }
+      return {...report,rows:report.rows.map(r=>({...r,stopaj:amounts.get(packKey(r.date,r.platform))||0}))};
+    }
+    const currentPackage=()=>{
+      const report=packageDraft&&packageDraftScope===roomScope()?packageDraft:(state.packageReport||null);
+      if(report&&!packStopajReady(report)&&packageCheckCache.id===report.id&&packageCheckCache.scope===roomScope()&&packageCheckCache.adjustedRows)
+        return {...report,rows:packageCheckCache.adjustedRows};
+      return report;
+    };
     function packView(report){
       if(!report)return {rows:[],total:packTotals([]),daily:[],platforms:[]};
       if(packageViewId!==report.id){packageViewId=report.id;packageStart=report.start;packageEnd=report.end;packagePlatformFilter="all";packageDetail="daily";}
@@ -1179,9 +1195,9 @@
       return `<td class="p-2 text-right whitespace-nowrap tabular-nums ${highlight?(value>0?"text-rose-700 font-bold":value<0?"text-emerald-700 font-bold":"font-bold"):""}">${value===null?"—":packMoney(value)}</td>`;
     }
     function packTableCells(r){
-      return [r.total,r.door,r.online,r.unknown,r.credits,r.debits,r.net].map(v=>packAmountCell(v)).join("")+packAmountCell(r.raw,{highlight:true})+packAmountCell(r.matched,{highlight:true});
+      return [r.total,r.door,r.online,r.unknown,r.credits,r.debits,r.net,r.stopaj,r.comparisonNet].map(v=>packAmountCell(v)).join("")+packAmountCell(r.raw,{highlight:true})+packAmountCell(r.matched,{highlight:true});
     }
-    const packHeaders=["Sipariş toplamı","Kapıda","Online","Diğer ödeme","Cari alacak","Cari borç","Cari net","Ham fark","Online fark (eşleşen)"];
+    const packHeaders=["Sipariş toplamı","Kapıda","Online","Diğer ödeme","Cari alacak","Cari borç","Cari net","Net e-stopaj","Kıyas cari neti","Ham fark (stopaj hariç)","Online fark (eşleşen)"];
     let packageImportPreview=null,packagePreviewContext=null,packageReferenceDecisions={},packReviewBusy=false;
     let packageCheckCache={id:"",scope:"",checks:null,loading:false,error:""};
     let packAuditStatus="pending",packAuditCategory="all",packAuditPeriod="range",packAuditQuery="",packAuditPage=0,packChangePage=0;
@@ -1194,11 +1210,11 @@
       return packageCheckCache.id===report?.id&&packageCheckCache.scope===roomScope()?packageCheckCache.checks:null;
     }
     function ensurePackageChecks(report){
-      if(!packageHasLedger(report)||Array.isArray(report.checks))return;
+      if(!packageHasLedger(report)||(Array.isArray(report.checks)&&packStopajReady(report)))return;
       const scope=roomScope(),id=report.id;
       if(packageCheckCache.id===id&&packageCheckCache.scope===scope)return;
       const cache={id,scope,checks:null,loading:true,error:""};packageCheckCache=cache;
-      packDecodeLedger(report).then(ledger=>{cache.checks=buildPackageIssues(ledger,report);}).catch(e=>{cache.error=e.message;}).finally(()=>{
+      packDecodeLedger(report).then(ledger=>{const adjusted=packRestoreStopaj(report,ledger);cache.adjustedRows=adjusted.rows;cache.checks=buildPackageIssues(ledger,adjusted);}).catch(e=>{cache.error=e.message;}).finally(()=>{
         cache.loading=false;
         if(packageCheckCache===cache&&roomScope()===scope&&activeTab==="paket")render();
       });
@@ -1294,7 +1310,9 @@
     }
 
     function renderPackageTab(){
-      const report=currentPackage(),v=packView(report),draft=!!packageDraft&&packageDraftScope===roomScope(),platforms=report?[...new Set([...PACK_PLATFORMS,...report.rows.map(r=>r.platform)])]:PACK_PLATFORMS;
+      const report=currentPackage();
+      if(report&&!packStopajReady(report))ensurePackageChecks(report);
+      const v=packView(packStopajReady(report)?report:null),draft=!!packageDraft&&packageDraftScope===roomScope(),platforms=report?[...new Set([...PACK_PLATFORMS,...report.rows.map(r=>r.platform)])]:PACK_PLATFORMS;
       const filesHtml=files=>files.length?files.map(f=>esc(f.name)).join(" · "):"Dosya seçilmedi";
       const disabled=packageBusy||packReviewBusy?"disabled":"";
       const hasArchive=packageHasLedger(state.packageReport);
@@ -1317,7 +1335,7 @@
         ${renderPackageImportPreview()}
         ${packageNotice?`<div role="status" class="text-sm rounded-lg p-3 ${packageError?"bg-rose-50 text-rose-800":"bg-teal-50 text-teal-800"}">${esc(packageNotice)}</div>`:""}
       </section>
-      ${!report?`<section class="bg-white rounded-xl border border-slate-200 p-6 text-center"><h3 class="font-semibold">Henüz paket raporu yok</h3><p class="text-sm text-slate-500 mt-1">İlk kurulumda iki dosya grubunu seçip karşılaştırın.</p></section>`:`
+      ${report&&!packStopajReady(report)?`<section class="bg-amber-50 border border-amber-200 rounded-xl p-4 text-sm text-amber-900"><b>Stopaj hariç rapor hazırlanıyor.</b> ${!packageHasLedger(report)?"Önceki özet stopajı ayrı içermiyor. Güncel kıyas için geçmiş sipariş ve cari dosyalarını yeniden yükleyin; eski kayıtlar korunur.":packageCheckCache.error?esc(packageCheckCache.error)+' <button id="packRetryChecks" type="button" class="underline font-semibold">Tekrar dene</button>':"Kayıtlı işlem arşivi okunuyor; dosyaları yeniden yüklemeniz gerekmez."}</section>`:!report?`<section class="bg-white rounded-xl border border-slate-200 p-6 text-center"><h3 class="font-semibold">Henüz paket raporu yok</h3><p class="text-sm text-slate-500 mt-1">İlk kurulumda iki dosya grubunu seçip karşılaştırın.</p></section>`:`
       <section class="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
         <div class="flex flex-wrap justify-between items-start gap-2"><div><h3 class="font-bold">${draft?"Önizleme · Henüz kaydedilmedi":"Kaydedilmiş paket raporu"}</h3><p class="text-xs text-slate-500 mt-1">Sipariş kapsamı: ${shortDate(report.start)} – ${shortDate(report.end)} · Cari kayıt tarihleri: ${shortDate(report.cariStart)} – ${shortDate(report.cariEnd)}</p></div><button id="packExport" type="button" class="bg-emerald-700 text-white px-3 py-2 rounded-lg text-sm">Excel'e Aktar</button></div>
         <div class="flex flex-wrap gap-3 items-end">
@@ -1326,24 +1344,26 @@
           <div><label class="block text-xs font-semibold text-slate-500 mb-1" for="packPlatform">Platform</label><select id="packPlatform" class="${inputCls}"><option value="all">Tümü</option>${platforms.map(p=>`<option value="${esc(p)}" ${p===packagePlatformFilter?"selected":""}>${esc(p)}</option>`).join("")}</select></div>
           <div><label class="block text-xs font-semibold text-slate-500 mb-1" for="packDetail">Görünüm</label><select id="packDetail" class="${inputCls}"><option value="daily" ${packageDetail==="daily"?"selected":""}>Günlük toplam</option><option value="platform" ${packageDetail==="platform"?"selected":""}>Gün + platform</option></select></div>
         </div>
-        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
           ${kpi("Restoran sipariş toplamı",totals.total,"text-blue-700","Teslim edilen tüm paketler")}
-          ${kpi("Cari net",totals.net,"text-teal-700","Alacak − borç")}
-          ${kpi("Ham fark",totals.raw,totals.raw>0?"text-rose-700":"text-emerald-700","Tüm sipariş − cari net")}
-          ${kpi("Eşleşen online fark",totals.matched,totals.matched>0?"text-rose-700":"text-emerald-700","Online − net (eşleşen gün/platform)")}
+          ${kpi("Cari net",totals.net,"text-teal-700","Alacak − borç (ekstre)")}
+          ${kpi("Net e-stopaj",totals.stopaj,"text-slate-700","Borç − alacak; farklara dahil değil")}
+          ${kpi("Kıyas cari neti",totals.comparisonNet,"text-teal-700","Cari net + net e-stopaj")}
+          ${kpi("Ham fark",totals.raw,totals.raw>0?"text-rose-700":"text-emerald-700","Tüm sipariş − kıyas cari neti")}
+          ${kpi("Eşleşen online fark",totals.matched,totals.matched>0?"text-rose-700":"text-emerald-700","Online − kıyas cari neti (eşleşen gün/platform)")}
         </div>
-        <p class="text-xs text-slate-500">Ham fark, kapıda tahsilatları ve henüz cariye yansımamış satışları da içerir; doğrudan tahsil edilecek alacak değildir. Eşleşen online fark yalnızca her platformun ilk ve son cari satış tarihi ile sipariş dosyasının kesiştiği günleri kapsar; kapsam içindeki eksik hareketler farkta gösterilir. Karşılaştırma dışında kalan online: <b>${packMoney(totals.unmatchedOnline)}</b>. Diğer ödeme tipleri: <b>${packMoney(totals.unknown)}</b>.</p>
+        <p class="text-xs text-slate-500">Her iki fark hesabında e-stopaj (stopaj iadesi dahil) hariç tutulur. Gelir ve gider kayıtlarına hiçbir aktarım yapılmaz. Ham fark, kapıda tahsilatları ve henüz cariye yansımamış satışları da içerir; doğrudan tahsil edilecek alacak değildir. Eşleşen online fark yalnızca her platformun ilk ve son cari satış tarihi ile sipariş dosyasının kesiştiği günleri kapsar; kapsam içindeki eksik hareketler farkta gösterilir. Karşılaştırma dışında kalan online: <b>${packMoney(totals.unmatchedOnline)}</b>. Diğer ödeme tipleri: <b>${packMoney(totals.unknown)}</b>.</p>
       </section>
-      <section class="bg-white rounded-xl border border-slate-200 p-4 space-y-3"><h3 class="font-bold text-sm">Platform özeti · seçili dönem</h3><div class="overflow-x-auto"><table class="w-full text-xs text-left"><thead class="bg-slate-100 text-slate-600">${tableHead}</thead><tbody class="divide-y divide-slate-100">${v.platforms.map(r=>tableRow(r.label,r,report.lastSale[r.label]?"Son cari satış: "+shortDate(report.lastSale[r.label]):"Cari satış yok")).join("")||'<tr><td colspan="11" class="p-3 text-slate-400">Kayıt bulunamadı.</td></tr>'}</tbody><tfoot class="bg-slate-100 font-semibold">${tableRow("TOPLAM",totals,totals.unmatchedCount+" kontrol dışı gün/platform")}</tfoot></table></div></section>
+      <section class="bg-white rounded-xl border border-slate-200 p-4 space-y-3"><h3 class="font-bold text-sm">Platform özeti · seçili dönem</h3><div class="overflow-x-auto"><table class="w-full text-xs text-left"><thead class="bg-slate-100 text-slate-600">${tableHead}</thead><tbody class="divide-y divide-slate-100">${v.platforms.map(r=>tableRow(r.label,r,report.lastSale[r.label]?"Son cari satış: "+shortDate(report.lastSale[r.label]):"Cari satış yok")).join("")||'<tr><td colspan="13" class="p-3 text-slate-400">Kayıt bulunamadı.</td></tr>'}</tbody><tfoot class="bg-slate-100 font-semibold">${tableRow("TOPLAM",totals,totals.unmatchedCount+" kontrol dışı gün/platform")}</tfoot></table></div></section>
       <section class="bg-white rounded-xl border border-slate-200 p-4 space-y-3"><h3 class="font-bold text-sm">Günlük mutabakat</h3><div class="overflow-x-auto"><table class="w-full text-xs text-left"><thead class="bg-slate-100 text-slate-600">${tableHead}</thead><tbody class="divide-y divide-slate-100">
         ${packageDetail==="platform"?v.rows.map(r=>tableRow(shortDate(r.date)+" · "+r.platform,r,r.status)).join(""):v.daily.map(r=>tableRow(shortDate(r.label),r,[r.unmatchedCount?r.unmatchedCount+" platform kapsam dışı":"",r.missingCount?r.missingCount+" eksik satır (kapsam içinde)":""] .filter(Boolean).join(" · ")||"Karşılaştırılabilir")).join("")}
-        ${!v.rows.length?'<tr><td colspan="11" class="p-3 text-slate-400">Bu filtrede kayıt bulunamadı.</td></tr>':""}
+        ${!v.rows.length?'<tr><td colspan="13" class="p-3 text-slate-400">Bu filtrede kayıt bulunamadı.</td></tr>':""}
         </tbody><tfoot class="bg-slate-800 text-white">${tableRow("GENEL TOPLAM",totals,"","pack-total-row")}</tfoot></table></div></section>
       ${renderPackageAudit(report,draft)}
       <section class="bg-white rounded-xl border border-slate-200 p-4 space-y-2"><h3 class="font-bold text-sm">Dosya kontrolü ve ayrı tutulan işlemler</h3>
         <p class="text-xs text-slate-600 break-words">Sipariş: ${report.orderFiles.map(esc).join(" · ")}<br>Cari: ${report.cariFiles.map(esc).join(" · ")}</p>
         <p class="text-xs text-slate-600">${report.stats.orderRows} teslim edilen sipariş · ${report.stats.cariRows} tarihli ilgili cari satır · ${report.stats.orderDuplicates} değişmemiş/tekrar sipariş ve ${report.stats.cariDuplicates} değişmemiş/tekrar cari satır atlandı (son aktarım) · ${report.stats.skippedOrders} teslim edilmemiş sipariş hariç · ${report.stats.otherCari} paket dışı cari satır hariç · ${report.stats.unknownPayments} diğer ödeme tipi.</p>
-        <p class="text-xs text-slate-500">Cari hareketler açıklamadaki işlem gününe göre (deftere kayıt tarihi değil) eşleştirilir. Her iki dosyada da hareket bulunmayan günler listelenmez. İade, indirim, iptal, düzeltme ve stopaj ilgili günün borç/alacak hesabına işlenir. Tarihsiz / ortak komisyon ve QR-kiosk bedelleri günlük farktan ayrı tutulur; aşağıdaki kayıtlar yüklenen tüm dosyalar içindir.</p>
+        <p class="text-xs text-slate-500">Cari hareketler açıklamadaki işlem gününe göre (deftere kayıt tarihi değil) eşleştirilir. Her iki dosyada da hareket bulunmayan günler listelenmez. İade, indirim, iptal ve düzeltmeler ilgili günün kıyas hesabında kalır. E-stopaj ekstre borç/alacak tutarlarında görünür fakat kıyas cari netinde etkisi geri alınır. Tarihsiz / ortak komisyon ve QR-kiosk bedelleri günlük farktan ayrı tutulur; aşağıdaki kayıtlar yüklenen tüm dosyalar içindir.</p>
         ${report.adjustments.length?`<details><summary class="text-sm text-teal-700 cursor-pointer font-semibold">Günlük rapora dağıtılmayan ${report.adjustments.length} hareketi göster</summary><div class="overflow-x-auto mt-2"><table class="w-full text-xs"><thead class="bg-slate-100"><tr><th class="text-left p-2">Kayıt tarihi</th><th class="text-left p-2">Platform / açıklama</th><th class="text-right p-2">Borç</th><th class="text-right p-2">Alacak</th></tr></thead><tbody>${report.adjustments.map(a=>`<tr class="border-b"><td class="p-2 whitespace-nowrap">${shortDate(a.post)}</td><td class="p-2">${esc(a.platform)} · ${esc(a.kind)}<br>${esc(a.desc)}</td>${packAmountCell(a.debits)}${packAmountCell(a.credits)}</tr>`).join("")}</tbody></table></div></details>`:""}
       </section>`}`;
     }
@@ -1375,16 +1395,16 @@
       }
     }
     async function exportPackageExcel(){
-      const report=currentPackage();if(!report)return;
-      const v=packView(report),toRow=(label,r,status)=>[label,r.total/100,r.door/100,r.online/100,r.unknown/100,r.credits/100,r.debits/100,r.net/100,r.raw/100,r.matched===null?null:r.matched/100,status];
+      const report=currentPackage();if(!packStopajReady(report))return;
+      const v=packView(report),toRow=(label,r,status)=>[label,r.total/100,r.door/100,r.online/100,r.unknown/100,r.credits/100,r.debits/100,r.net/100,r.stopaj/100,r.comparisonNet/100,r.raw/100,r.matched===null?null:r.matched/100,status];
       try{
         await loadImportScript("https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js","XLSX");
         const wb=XLSX.utils.book_new(),head=["Tarih / Platform",...packHeaders,"Durum"];
-        const add=(name,rows)=>{const ws=XLSX.utils.aoa_to_sheet(rows);ws["!cols"]=[{wch:38},...Array.from({length:9},()=>({wch:20})),{wch:34}];XLSX.utils.book_append_sheet(wb,ws,name);};
+        const add=(name,rows)=>{const ws=XLSX.utils.aoa_to_sheet(rows);ws["!cols"]=[{wch:38},...Array.from({length:packHeaders.length},()=>({wch:23})),{wch:34}];XLSX.utils.book_append_sheet(wb,ws,name);};
         add("Platform özeti",[head,...v.platforms.map(r=>toRow(r.label,r,"Son cari satış: "+shortDate(report.lastSale[r.label]))),toRow("TOPLAM",v.total,"")]);
         add("Günlük toplam",[head,...v.daily.map(r=>toRow(r.label,r,r.unmatchedCount+" platform kontrol dışı")),toRow("TOPLAM",v.total,"")]);
         add("Gün ve platform",[head,...v.rows.map(r=>toRow(r.date+" · "+r.platform,r,r.status)),toRow("TOPLAM",v.total,"")]);
-        add("Hesap yöntemi",[["Dönem",packageStart+" – "+packageEnd],["Ham fark","Tüm teslim edilen sipariş − (Cari alacak − borç)"],["Online fark","Online sipariş − cari net; yalnızca ilk/son cari satış ve sipariş kapsamı içindeki günler, belirsiz ödeme tipleri hariç"],["Pozitif fark","Sipariş kaydı cari netten büyük; tahsil edilecek kesin tutar değildir"],["Cari tarih","Açıklamadaki işlem tarihi; tarihsiz ve ortak bedeller ayrı tutulur"]]);
+        add("Hesap yöntemi",[["Dönem",packageStart+" – "+packageEnd],["Net e-stopaj","Stopaj borç − stopaj alacak; yalnız paket raporunda gösterilir"],["Kıyas cari neti","Cari alacak − cari borç + net e-stopaj"],["Ham fark","Tüm teslim edilen sipariş − kıyas cari neti"],["Online fark","Online sipariş − kıyas cari neti; yalnızca ilk/son cari satış ve sipariş kapsamı içindeki günler, belirsiz ödeme tipleri hariç"],["Pozitif fark","Sipariş kaydı cari netten büyük; tahsil edilecek kesin tutar değildir"],["Cari tarih","Açıklamadaki işlem tarihi; tarihsiz ve ortak bedeller ayrı tutulur"]]);
         add("Ayrı cari hareketler",[["Kayıt tarihi","Platform","Tür","Açıklama","Borç","Alacak"],...report.adjustments.map(a=>[a.post,a.platform,a.kind,a.desc,a.debits/100,a.credits/100])]);
         let checks=packAvailableChecks(report);
         if(report.ledgerVersion&&!checks)checks=buildPackageIssues(await packDecodeLedger(report),report);
