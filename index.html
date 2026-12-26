@@ -18,6 +18,22 @@
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
     .tabular-nums { font-variant-numeric: tabular-nums; }
+    .revenue-calendar-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px;min-width:805px}
+    .cal-scroll{overflow-x:auto;padding:2px 1px 8px;max-width:100%;overscroll-behavior-x:contain}
+    .cal-weekday{padding:8px 3px;text-align:center;font-weight:700;font-size:12px;color:#475569;background:#e2e8f0;border-radius:7px}
+    .cal-empty{background:#f1f5f9;border:1px dashed #e2e8f0;border-radius:12px;min-height:115px}
+    .cal-no-data{background:#f8fafc}
+    .cal-scroll-hint,.cal-day-mobile{display:none}
+    .cal-cell{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:10px;min-width:0}
+    .cal-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;font-size:12px;font-weight:700;color:#334155}
+    .cal-tag{background:#0f766e;color:white;font-size:10px;padding:2px 5px;border-radius:5px}
+    .cal-value{font-size:clamp(13px,1.45vw,18px);font-weight:800;line-height:1.25;margin-top:12px;overflow-wrap:anywhere}
+    .cal-best{border-top:1px solid #e2e8f0;margin-top:12px;padding-top:8px;font-size:12px;overflow-wrap:anywhere}
+    .cal-record{border-color:#86efac;background:#f0fdf4}
+    .cal-today{outline:2px solid #0f766e;outline-offset:-2px}
+    .pack-total-row td{color:white!important}
+    @media(max-width:900px){.cal-scroll-hint,.cal-day-mobile{display:inline}.cal-value{font-size:15px}}
+
   </style>
 </head>
 <body class="bg-slate-50 text-slate-900 min-h-screen pb-24">
@@ -61,6 +77,7 @@
         { id: "c4", date: offsetDate(-2), partner: "Ortak 2", type: "Kâr Ödemesi (-)", desc: "Şirket kâr ödemesi", amount: 30000 },
       ],
       deletedImportedExpenses: [],
+      packageReport: null,
       cloudConfig: {
         roomId: "sirket-odasi-01",
         firebaseJson: ""
@@ -141,7 +158,8 @@
         expenses: Array.isArray(data.expenses) ? data.expenses : [],
         deletedImportedExpenses: Array.isArray(data.deletedImportedExpenses) ? data.deletedImportedExpenses : [],
         scheduledPayments: Array.isArray(data.scheduledPayments) ? data.scheduledPayments : [],
-        capitalMovements: Array.isArray(data.capitalMovements) ? data.capitalMovements : []
+        capitalMovements: Array.isArray(data.capitalMovements) ? data.capitalMovements : [],
+        packageReport: data.packageReport || null
       };
       saveLocal();
     }
@@ -181,7 +199,7 @@
           syncStatus = "Bulut bağlı · " + roomId;
         } else {
           // İlk bağlantıda bu cihazdaki mevcut kayıtları ilk bulut verisi olarak aktar.
-          await sdk.setDoc(cloudRoomRef, cloudPayload(state));
+          await sdk.setDoc(cloudRoomRef, { ...cloudPayload(state), packageReport: state.packageReport || null });
           syncStatus = "İlk kayıtlar buluta aktarıldı · " + roomId;
         }
 
@@ -224,7 +242,8 @@
               expenses: latest.expenses || [],
               deletedImportedExpenses: latest.deletedImportedExpenses || [],
               scheduledPayments: latest.scheduledPayments || [],
-              capitalMovements: latest.capitalMovements || []
+              capitalMovements: latest.capitalMovements || [],
+              packageReport: latest.packageReport || null
             };
             mutator(next);
             committedNext = next;
@@ -678,6 +697,782 @@
         rows.map(r => [r.date, r.restaurant, r.delivery, r.sales, r.capital, r.incomeTotal, r.restTickets, r.packTickets, r.tickets, r.average]));
     }
 
+    // Aylık takvim: ayın bütün günleri Pazartesi–Pazar sütunlarında yer alır.
+    const calendarWeekdays=["Pazartesi","Salı","Çarşamba","Perşembe","Cuma","Cumartesi","Pazar"];
+    const calendarToday=()=>{
+      const p=Object.fromEntries(new Intl.DateTimeFormat("en-CA",{timeZone:"Europe/Istanbul",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date()).map(x=>[x.type,x.value]));
+      return p.year+"-"+p.month+"-"+p.day;
+    };
+    const shiftDay=(iso,n)=>{const d=new Date(iso+"T12:00:00Z");d.setUTCDate(d.getUTCDate()+n);return d.toISOString().slice(0,10);};
+    const weekdayIndex=iso=>(new Date(iso+"T12:00:00Z").getUTCDay()+6)%7;
+    const shortDate=iso=>iso?iso.split("-").reverse().join("."):"—";
+    function shiftCalendarMonth(month,offset){
+      const d=new Date(month+"-01T12:00:00Z");d.setUTCMonth(d.getUTCMonth()+offset);return d.toISOString().slice(0,7);
+    }
+    function calendarMonthBounds(month){
+      if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)||month<"0001-01"||month>"9998-12")return null;
+      const first=month+"-01",last=shiftDay(shiftCalendarMonth(month,1)+"-01",-1);
+      return {first,last,count:Number(last.slice(-2))};
+    }
+    function calendarData(month, rows=salesRevenueRows(), today=calendarToday()){
+      const bounds=calendarMonthBounds(month);
+      if(!bounds)return [];
+      const daily=new Map(), best=Array(7).fill(null);
+      for(const r of rows){
+        if(isCapitalRevenue(r)||!importDate(r.date))continue;
+        daily.set(r.date,(daily.get(r.date)||0)+(Number(r.amount)||0));
+      }
+      for(const [date,amount] of daily){
+        if(date>today)continue;
+        const i=weekdayIndex(date);
+        if(!best[i]||amount>best[i].amount||(amount===best[i].amount&&date>best[i].date))best[i]={date,amount};
+      }
+      return Array.from({length:bounds.count},(_,i)=>{
+        const date=shiftDay(bounds.first,i),wi=weekdayIndex(date);
+        const amount=daily.has(date)?daily.get(date):null;
+        return {date,day:calendarWeekdays[wi],amount,best:best[wi],today:date===today,future:date>today,record:amount!==null&&date<=today&&best[wi]?.amount===amount};
+      });
+    }
+    function renderRevenueCalendar(){
+      const month=calendarMonthBounds(reportMonth)?reportMonth:calendarToday().slice(0,7);
+      const days=calendarData(month);
+      const title=new Date(month+"-01T12:00:00Z").toLocaleDateString("tr-TR",{month:"long",year:"numeric",timeZone:"UTC"});
+      const blankStart=weekdayIndex(days[0].date), blankEnd=(7-(blankStart+days.length)%7)%7;
+      const blanks=n=>'<div class="cal-empty" aria-hidden="true"></div>'.repeat(n);
+      const recorded=days.filter(d=>d.amount!==null),total=recorded.reduce((s,d)=>s+d.amount,0);
+      const amountText=n=>n.toLocaleString("tr-TR",{maximumFractionDigits:2})+" ₺";
+      return `<section class="rounded-xl border border-slate-200 p-3 sm:p-4 bg-slate-50 space-y-3" aria-label="Aylık ciro takvimi">
+        <div class="flex flex-wrap gap-3 items-center justify-between">
+          <div><h3 class="text-sm font-bold text-slate-800">Aylık Ciro Takvimi</h3><p class="text-lg font-bold text-slate-900 mt-1">${title}</p></div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button id="calPrev" type="button" class="border border-slate-300 bg-white px-3 py-1.5 rounded-lg text-sm" aria-label="Önceki ay">‹ Önceki ay</button>
+            <input id="calMonth" aria-label="Takvim ayı seçin" type="month" value="${month}" min="0001-01" max="9998-12" class="bg-white border border-slate-300 rounded-lg px-2 py-1.5 text-sm"/>
+            <button id="calNext" type="button" class="border border-slate-300 bg-white px-3 py-1.5 rounded-lg text-sm" aria-label="Sonraki ay">Sonraki ay ›</button>
+            <button id="calToday" type="button" class="bg-slate-800 text-white px-3 py-1.5 rounded-lg text-xs">Bu ay</button>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+          <div class="bg-white rounded-lg border border-slate-200 p-3"><div class="text-slate-500">Aylık toplam satış cirosu</div><b class="text-base text-teal-700 tabular-nums">${fmtTL(total)}</b></div>
+          <div class="bg-white rounded-lg border border-slate-200 p-3"><div class="text-slate-500">Ciro kaydı olan gün</div><b class="text-base tabular-nums">${recorded.length} / ${days.length}</b></div>
+          <div class="bg-white rounded-lg border border-slate-200 p-3"><div class="text-slate-500">Günlük ortalama (kayıtlı günler)</div><b class="text-base tabular-nums">${recorded.length?fmtTL(total/recorded.length):"—"}</b></div>
+        </div>
+        <p class="cal-scroll-hint text-xs text-slate-500">Takvimin diğer günlerini görmek için yatay kaydırın.</p>
+        <div class="cal-scroll" tabindex="0" aria-label="Pazartesiden pazara aylık takvim">
+          <div class="revenue-calendar-grid">
+            ${calendarWeekdays.map(d=>`<div class="cal-weekday">${d}</div>`).join("")}
+            ${blanks(blankStart)}
+            ${days.map(d=>`<article class="cal-cell ${d.today?"cal-today":""} ${d.record?"cal-record":""} ${d.amount===null?"cal-no-data":""}" aria-label="${shortDate(d.date)} ${d.day}">
+              <div class="cal-head"><span>${Number(d.date.slice(-2))} <span class="cal-day-mobile">${d.day.slice(0,3)}</span></span>${d.today?'<span class="cal-tag">Bugün</span>':""}</div>
+              <div class="cal-value tabular-nums ${d.amount===null?"text-slate-400":"text-slate-900"}">${d.amount===null?"—":amountText(d.amount)}</div>
+              <div class="text-xs text-slate-500">${d.amount===null?(d.future?"Henüz gelmedi":"Ciro kaydı yok"):d.record?"Gün rekoru":"Toplam satış cirosu"}</div>
+              <div class="cal-best"><span class="text-slate-500 text-xs">En yüksek ${d.day.toLocaleLowerCase("tr-TR")}</span><b class="block text-emerald-800 tabular-nums">${d.best?amountText(d.best.amount):"—"}</b><span class="text-xs text-slate-500">${d.best?shortDate(d.best.date):"Henüz kayıt yok"}</span></div>
+            </article>`).join("")}
+            ${blanks(blankEnd)}
+          </div>
+        </div>
+        <p class="text-xs text-slate-500">Restoran + paket + diğer satışlar, sermaye hariç. Yeşil kutu: aynı hafta gününün tüm kayıtlı tarihlerdeki rekoru. Bugünün cirosu henüz tamamlanmamış olabilir. Takvim seçili rapor ayının tamamını gösterir; alttaki liste başlangıç/bitiş tarihleriyle ayrıca filtrelenebilir.</p>
+      </section>`;
+    }
+    // Rapor ayı ve takvim ayı birlikte değişir. Tarih aralığı ay seçildiğinde yeniden ayarlanır;
+    // manuel tarih aralığı seçimleri daha sonra bağımsız olarak yapılabilir.
+    function selectReportMonth(month){
+      const b=calendarMonthBounds(month);
+      if(!b)return;
+      reportMonth=month;rangeStart=b.first;
+      const today=calendarToday();
+      rangeEnd=today.slice(0,7)===month?today:b.last;
+      render();
+    }
+    function bindCalendarEvents(){
+      const base=()=>calendarMonthBounds(reportMonth)?reportMonth:calendarToday().slice(0,7);
+      document.getElementById("calPrev")?.addEventListener("click",()=>selectReportMonth(shiftCalendarMonth(base(),-1)));
+      document.getElementById("calNext")?.addEventListener("click",()=>selectReportMonth(shiftCalendarMonth(base(),1)));
+      document.getElementById("calToday")?.addEventListener("click",()=>selectReportMonth(calendarToday().slice(0,7)));
+      document.getElementById("calMonth")?.addEventListener("change",e=>selectReportMonth(e.target.value));
+    }
+
+    // Paket mutabakatı: sadece ayrı rapor; ciro/gider kayıtlarını değiştirmez.
+    const PACK_PLATFORMS=["Migros","TG-SanaGelsin","Trendyol","Yemek Sepeti"];
+    const packPlatform=v=>{
+      const n=headerNorm(v);
+      if(n.includes("trendyol"))return "Trendyol";
+      if(n==="ys"||n.includes("yemeksepeti"))return "Yemek Sepeti";
+      if(n.includes("migros"))return "Migros";
+      if(/sanagelsin|tiklagelsin|tiklagelsn/.test(n))return "TG-SanaGelsin";
+      return String(v??"").trim();
+    };
+    const packCash=v=>/kapida|^nakit$/.test(norm(v));
+    const packOnline=v=>/online|internetten|trendyol go|cuzdan odeme|vodafone mobil/.test(norm(v));
+    const packMoney=n=>fmtTL(n/100);
+    const packEmpty=()=>({orders:0,total:0,door:0,online:0,unknown:0,credits:0,debits:0,salesCredits:0,cariCount:0});
+    const packFields=Object.keys(packEmpty());
+    const packAdd=(target,row)=>{for(const k of packFields)target[k]+=(Number(row[k])||0);return target;};
+    const packKey=(date,platform)=>JSON.stringify([date,platform]);
+    function packExplainDate(desc){
+      const matches=[...String(desc).matchAll(/\b\d{1,2}[.\/-]\d{1,2}[.\/-](?:\d{4}|\d{2})\b/g)].map(m=>importDate(m[0])).filter(Boolean);
+      const dates=[...new Set(matches)];
+      return dates.length===1?dates[0]:"";
+    }
+    function packCariPlatform(code,desc){
+      const n=headerNorm(code),d=norm(desc);
+      if(n==="onlnfrpltf"||/kom\.\s*bed|komisyon/.test(d)&&/migros.*trendyol|trendyol.*migros/.test(d))return "Ortak platform komisyonu";
+      if(n==="trendyol"||n==="trendstpj")return "Trendyol";
+      if(n==="ysonline"||n==="yspetistpj")return "Yemek Sepeti";
+      if(n==="migros")return "Migros";
+      if(["tiklagelsn","tiklagelsin","sanagelsin","tgsanagelsin"].includes(n))return "TG-SanaGelsin";
+      return "";
+    }
+    function packCariKind(desc,code,credit,debit){
+      const d=norm(desc),n=headerNorm(code);
+      if(/stopaj|stpj/.test(d+" "+n))return "Stopaj";
+      if(/qr|kiosk|platform bedeli|komisyon|kom\.\s*bed/.test(d))return "Dağıtılamayan hizmet/komisyon";
+      if(/iade/.test(d))return "İade";
+      if(/iptal/.test(d))return "İptal";
+      if(/indirim/.test(d))return "İndirim";
+      if(/duzeltme/.test(d))return "Düzeltme";
+      if(credit>0&&debit===0)return "Satış";
+      return "Diğer cari hareket";
+    }
+    async function readPackageSheets(file){
+      if(!/\.xlsx?$/i.test(file.name))throw Error("Yalnızca .xls veya .xlsx seçilebilir: "+file.name);
+      if(file.size>30*1024*1024)throw Error("30 MB sınırı aşıldı: "+file.name);
+      await loadImportScript("https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js","XLSX");
+      const wb=XLSX.read(await file.arrayBuffer(),{type:"array",cellDates:false});
+      return {name:file.name,sheets:wb.SheetNames.map(name=>({name,rows:XLSX.utils.sheet_to_json(wb.Sheets[name],{header:1,raw:true,defval:"",blankrows:true})}))};
+    }
+    // Paket işlem arşivi: kimliği belli satırları birleştir, eksik dosya eski kaydı silmez.
+    // Cari fişleri aynı fiş/belge/neden kodu + işlem günü üzerinden tanırız:
+    // örneğin toplu stopaj fişinde her tarih ayrı satırdır.
+    const packUid=()=>globalThis.crypto?.randomUUID?.()||String(Date.now())+"-"+Math.random().toString(36).slice(2);
+    const packRecordSig=r=>r.type==="order"
+      ?JSON.stringify([r.date,r.amount,r.status,norm(r.payment),r.platform,norm(r.branch),r.onlineId,r.dcId])
+      :JSON.stringify([r.post,r.date,r.debits,r.credits,norm(r.desc),norm(r.code),r.platform,r.kind]);
+    const packRef=r=>r.type==="order"?[r.onlineId,r.dcId].filter(Boolean).join(" / "):[r.slip,r.document].filter(Boolean).join(" / ");
+    const packRecordDate=r=>r.date||r.post;
+    const packRecordAmounts=r=>r.type==="order"
+      ?packMoney(r.amount)+" · "+r.status+" · "+(r.payment||"Ödeme tipi yok")
+      :"Borç "+packMoney(r.debits)+" · Alacak "+packMoney(r.credits)+" · "+r.kind;
+    const packSource=r=>r.file+" / "+r.sheet+" · satır "+r.line;
+    const packCancel=r=>/iptal|iade|redded|teslim edilemedi/.test(r.status||"");
+    const packIDValue=(v,label)=>{
+      if(typeof v==="number"&&!Number.isSafeInteger(v))throw Error(label+" numarası Excel'de sayısal hassasiyet kaybetmiş. Bu sütunu metin olarak dışa aktarın.");
+      return String(v??"").trim();
+    };
+    const packKnownCustomer=r=>r.customer||"";
+    function parsePackageRecords(orderFiles,cariFiles){
+      const maps={order:new Map(),cari:new Map()},duplicates={order:0,cari:0},duplicateAlerts=new Map(),branches=new Set(),customers=new Set();
+      const add=r=>{
+        const map=maps[r.type],prior=map.get(r.key);
+        if(prior){
+          if(packRecordSig(prior)!==packRecordSig(r)){
+            throw Error("Çelişkili "+(r.type==="order"?"sipariş":"cari")+" kimliği: "+packRef(r)+" · "+r.platform+" · "+shortDate(packRecordDate(r))+". "+packSource(prior)+" ("+packRecordAmounts(prior)+") / "+packSource(r)+" ("+packRecordAmounts(r)+"). Bu satırların güncel halini kontrol edip yalnızca doğru dosyayı seçin. Hiçbir kayıt değişmedi.");
+          }
+          duplicates[r.type]++;
+          // Farklı aylık ekstrelerin örtüşmesi normaldir; tek dosya içindeki yinelenen iadeler ayrıca incelenir.
+          if(prior.file===r.file&&prior.sheet===r.sheet&&prior.line!==r.line&&r.type==="cari"&&["İade","İptal"].includes(r.kind)){
+            duplicateAlerts.set(r.key,{record:r,first:packSource(prior),other:packSource(r)});
+          }
+          return;
+        }
+        map.set(r.key,r);
+      };
+      for(const file of orderFiles){
+        let recognized=false;
+        for(const {name,rows} of file.sheets){
+          const hi=rows.findIndex(row=>{const h=row.map(headerNorm);return h.includes("tarih")&&h.includes("kanal")&&h.includes("tutar")&&h.includes("durum")&&h.includes("odemetipi")&&(h.includes("onlinesiparisno")||h.includes("dcsiparisno"));});
+          if(hi<0)continue;
+          recognized=true;
+          const h=rows[hi].map(headerNorm),idx=k=>h.indexOf(k),di=idx("tarih"),pi=idx("kanal"),ai=idx("tutar"),si=idx("durum"),mi=idx("odemetipi"),oi=idx("onlinesiparisno"),ci=idx("dcsiparisno"),bi=idx("subeadi");
+          for(let i=hi+1;i<rows.length;i++){
+            const r=rows[i],date=importDate(r[di]),platform=packPlatform(r[pi]),status=norm(r[si]),payment=String(r[mi]??"").trim();
+            if(!r.some(v=>String(v??"").trim()))continue;
+            if(!date&&/toplam|total/.test(norm(r[di])))continue;
+            if(!date||!platform||!status)throw Error(file.name+" / "+name+" satır "+(i+1)+": tarih, kanal veya durum okunamadı.");
+            const branch=String(r[bi]??"").trim(),onlineId=packIDValue(r[oi],file.name+" online sipariş"),dcId=packIDValue(r[ci],file.name+" DC sipariş");
+            if(branch)branches.add(norm(branch).replace(/\s+cafe$/,""));
+            if(!onlineId&&!dcId)throw Error(file.name+" satır "+(i+1)+": sipariş numarası eksik.");
+            const amount=amountTR(r[ai]);
+            if(String(r[ai]??"").trim()===""||!Number.isFinite(amount))throw Error(file.name+" satır "+(i+1)+": tutar okunamadı.");
+            const key=JSON.stringify(["o",norm(branch),platform,onlineId?"online:"+onlineId:"dc:"+date+"|"+dcId]);
+            add({type:"order",key,date,platform,branch,onlineId,dcId,status,payment,amount:cents(amount),file:file.name,sheet:name,line:i+1});
+          }
+        }
+        if(!recognized)throw Error(file.name+": DC Orders başlıkları bulunamadı (Tarih, Kanal, Tutar, Durum, Ödeme Tipi, Sipariş No).");
+      }
+      if(branches.size>1)throw Error("Sipariş dosyalarında birden fazla şube var. Yalnızca kendi restoranınızın dosyalarını seçin.");
+      for(const file of cariFiles){
+        let recognized=false;
+        for(const {name,rows} of file.sheets){
+          const hi=rows.findIndex(row=>{const h=row.map(headerNorm);return h.includes("tarih")&&h.includes("aciklama")&&h.includes("borc")&&h.includes("alacak")&&h.includes("fisno")&&h.includes("nedenkodu");});
+          if(hi<0)continue;
+          recognized=true;
+          const h=rows[hi].map(headerNorm),idx=k=>h.indexOf(k),di=idx("tarih"),si=idx("fisno"),de=idx("aciklama"),bi=idx("borc"),ci=idx("alacak"),ni=idx("nedenkodu"),dc=idx("dokumanno");
+          const custRow=rows.find(r=>r.some(v=>headerNorm(v)==="musterino"));
+          const cust=custRow?.find(v=>String(v??"").trim()&&headerNorm(v)!=="musterino");
+          if(!cust)throw Error(file.name+": Müşteri No. bulunamadı. Aynı cari fişin güvenli takibi için orijinal ekstreyi seçin.");
+          const customer=norm(cust);customers.add(customer);
+          for(let i=hi+1;i<rows.length;i++){
+            const r=rows[i],post=importDate(r[di]),desc=String(r[de]??"").trim(),code=String(r[ni]??"").trim();
+            if(!post){
+              if(String(r[di]??"").trim()&&!/musteri|toplam|total/.test(norm(r[di])))throw Error(file.name+" satır "+(i+1)+": cari kayıt tarihi okunamadı.");
+              continue;
+            }
+            const debit=amountTR(r[bi]),credit=amountTR(r[ci]);
+            if(!Number.isFinite(debit)||!Number.isFinite(credit))throw Error(file.name+" satır "+(i+1)+": borç/alacak tutarı okunamadı.");
+            const slip=packIDValue(r[si],file.name+" fiş"),document=packIDValue(r[dc],file.name+" belge"),platform=packCariPlatform(code,desc),kind=packCariKind(desc,code,credit,debit),date=packExplainDate(desc);
+            if(!slip&&!document)throw Error(file.name+" satır "+(i+1)+": fiş/belge numarası eksik.");
+            const referenceKey=JSON.stringify([customer,slip,document,norm(code)]);
+            // Bir fişte farklı günler ayrı işlemlerdir; tutar kimliğin parçası değildir.
+            const key=JSON.stringify(["c",referenceKey,date||post]);
+            add({type:"cari",key,referenceKey,customer,post,date,platform,desc,code,slip,document,kind,debits:cents(debit),credits:cents(credit),file:file.name,sheet:name,line:i+1});
+          }
+        }
+        if(!recognized)throw Error(file.name+": cari ekstre başlıkları bulunamadı (Tarih, Fiş No, Açıklama, Borç, Alacak, Neden Kodu).");
+      }
+      if(customers.size>1)throw Error("Cari dosyalarında birden fazla müşteri numarası var.");
+      if(orderFiles.length&&!maps.order.size)throw Error("Seçilen sipariş dosyalarında tarihli kayıt bulunamadı.");
+      if(cariFiles.length&&!maps.cari.size)throw Error("Seçilen cari dosyalarında tarihli kayıt bulunamadı.");
+      return {orders:[...maps.order.values()],caris:[...maps.cari.values()],duplicates,duplicateAlerts:[...duplicateAlerts.values()],orderFiles:orderFiles.map(f=>f.name),cariFiles:cariFiles.map(f=>f.name)};
+    }
+    function packLedgerEmpty(){return {version:2,orders:[],caris:[],history:[],duplicateAlerts:[],referenceAlerts:[],orderFiles:[],cariFiles:[]};}
+    function packLedgerValidate(ledger){
+      if(ledger?.version!==2||!Array.isArray(ledger.orders)||!Array.isArray(ledger.caris)||!Array.isArray(ledger.history)||!Array.isArray(ledger.duplicateAlerts)||!Array.isArray(ledger.referenceAlerts))throw Error("İşlem arşivi okunamadı. Önceki kayıtlar korunuyor.");
+      return ledger;
+    }
+    function mergePackageRecords(previous, incoming,decisions={}){
+      const ledger=packLedgerValidate(previous||packLedgerEmpty()),stamp=new Date().toISOString(),history=[...ledger.history];
+      const summary={order:{added:0,changed:0,unchanged:0,duplicate:incoming.duplicates.order,kept:0},cari:{added:0,changed:0,unchanged:0,duplicate:incoming.duplicates.cari,kept:0}};
+      const changes=[],pendingRefs=[],referenceAlerts=new Map(ledger.referenceAlerts.map(x=>[x.key,x])),duplicateAlerts=new Map(ledger.duplicateAlerts.map(x=>[x.record.key,x]));
+      for(const a of incoming.duplicateAlerts)duplicateAlerts.set(a.record.key,a);
+      const merge=(old,rows,type)=>{
+        const map=new Map(old.map(r=>[r.key,r])),keys=new Set(rows.map(r=>r.key));
+        summary[type].kept=old.filter(r=>!keys.has(r.key)).length;
+        const references=new Map(),fallbackOrders=new Map();
+        if(type==="cari")for(const r of old){if(!references.has(r.referenceKey))references.set(r.referenceKey,[]);references.get(r.referenceKey).push(r);}
+        else for(const r of old)if(r.dcId)fallbackOrders.set(JSON.stringify([norm(r.branch),r.platform,r.date,r.dcId]),r);
+        for(const next of rows){
+          const prior=map.get(next.key);
+          if(!prior){
+            // Fiş tarihi/numarası değişirse güvenli otomatik eşleşme yok.
+            // Toplu stopaj günlük satırları yeni tarih olarak tutulur; aynı referanslı yeni gün ayrıca işaretlenir.
+            if(type==="cari"){
+              const other=(references.get(next.referenceKey)||[]).filter(r=>r.key!==next.key&&!keys.has(r.key)&&map.has(r.key));
+              if(other.length&&!/stopaj/.test(norm(next.kind))){
+                const key=JSON.stringify([next.key,other.map(r=>r.key).sort()]),id=packIssueId(["reference-decision",key]),decision=decisions[id];
+                const replacement=other.find(r=>r.key===decision);
+                if(replacement){
+                  map.delete(replacement.key);map.set(next.key,next);summary[type].changed++;summary[type].kept=Math.max(0,summary[type].kept-1);
+                  const change={id:packUid(),at:stamp,type,old:replacement,next,reason:"Onaylanan cari tarih düzeltmesi"};changes.push(change);history.push(change);
+                  referenceAlerts.delete(key);continue;
+                }
+                if(decision!=="keep")pendingRefs.push({id,next,candidates:other});
+                referenceAlerts.set(key,{key,next,other:other.map(r=>({date:packRecordDate(r),ref:packRef(r),amount:packRecordAmounts(r)}))});
+              }
+            }else if(next.dcId){
+              const alt=fallbackOrders.get(JSON.stringify([norm(next.branch),next.platform,next.date,next.dcId]));
+              if(alt&&alt.key!==next.key&&!alt.onlineId&&next.onlineId&&!keys.has(alt.key)){
+                // Eski arşivde yalnız DC numarası varken sonradan online numara eklendi: aynı satırı kimlik yükseltmesiyle değiştir.
+                map.delete(alt.key);map.set(next.key,next);summary[type].changed++;summary[type].kept=Math.max(0,summary[type].kept-1);
+                const change={id:packUid(),at:stamp,type,old:alt,next,reason:"Online sipariş numarası eklendi"};changes.push(change);history.push(change);continue;
+              }
+              if(alt&&alt.key!==next.key){
+                throw Error("Aynı DC sipariş numarası farklı online kimlikle görünüyor: "+next.dcId+" · "+shortDate(next.date)+". Çift sayımı önlemek için güncel kaynak dosyayı doğrulayın; arşiv değiştirilmedi.");
+              }
+            }
+            map.set(next.key,next);summary[type].added++;continue;
+          }
+          if(packRecordSig(prior)===packRecordSig(next)){summary[type].unchanged++;continue;}
+          map.set(next.key,next);summary[type].changed++;
+          const change={id:packUid(),at:stamp,type,old:prior,next,reason:"Kaynak satırı değişti"};changes.push(change);history.push(change);
+        }
+        return [...map.values()];
+      };
+      const orders=merge(ledger.orders,incoming.orders,"order"),caris=merge(ledger.caris,incoming.caris,"cari");
+      const branches=new Set(orders.map(r=>norm(r.branch).replace(/\s+cafe$/,"")).filter(Boolean)),customers=new Set(caris.map(packKnownCustomer).filter(Boolean));
+      if(branches.size>1||customers.size>1)throw Error("Seçilen dosya, arşivdeki şube/müşteri bilgisiyle uyumlu değil. Kayıt yapılmadı.");
+      const result={version:2,orders,caris,history,duplicateAlerts:[...duplicateAlerts.values()],referenceAlerts:[...referenceAlerts.values()],
+        orderFiles:[...new Set([...ledger.orderFiles,...incoming.orderFiles])],cariFiles:[...new Set([...ledger.cariFiles,...incoming.cariFiles])]};
+      return {ledger:result,summary,changes,pendingRefs};
+    }
+    // Birleşmiş işlem arşivinden önceki raporla aynı hesaplamayı yeniden üret.
+    function aggregatePackageLedger(ledger,summary){
+      if(!ledger.orders.length||!ledger.caris.length)throw Error("İlk kurulum için hem sipariş sistemi hem cari ekstre dosyası gereklidir.");
+      const days=new Map(),adjustments=[],stats={orderDuplicates:summary.order.duplicate+summary.order.unchanged,cariDuplicates:summary.cari.duplicate+summary.cari.unchanged,skippedOrders:0,otherCari:0,orderRows:0,cariRows:0,unknownPayments:0};
+      const day=(date,platform)=>{const k=packKey(date,platform);if(!days.has(k))days.set(k,{date,platform,...packEmpty()});return days.get(k);};
+      const dates=[],cariDates=[],lastSale={},firstSale={},orderStatus={};
+      for(const r of ledger.orders){
+        dates.push(r.date);const v=day(r.date,r.platform);
+        if(r.status!=="teslim edildi"){stats.skippedOrders++;orderStatus[r.status]=(orderStatus[r.status]||0)+1;continue;}
+        v.orders++;v.total+=r.amount;stats.orderRows++;
+        if(packCash(r.payment))v.door+=r.amount;
+        else if(packOnline(r.payment))v.online+=r.amount;
+        else {v.unknown+=r.amount;stats.unknownPayments++;}
+      }
+      for(const r of ledger.caris){
+        cariDates.push(r.post);const {post,platform,kind,date,desc,debits,credits}=r;
+        if(!platform){
+          stats.otherCari++;
+          if(/trendyol|yemek sepeti|migros|sanagelsin|tikla gelsin/.test(norm(desc)))adjustments.push({post,platform:"Sınıflandırılamadı",kind:"Neden kodu kontrol edilmeli",desc,debits,credits});
+          continue;
+        }
+        if(!date||platform==="Ortak platform komisyonu"||kind==="Dağıtılamayan hizmet/komisyon"){
+          adjustments.push({post,platform,kind:!date&&kind!=="Dağıtılamayan hizmet/komisyon"?"Satış günü yok · "+kind:kind,desc,debits,credits});continue;
+        }
+        const v=day(date,platform);v.credits+=credits;v.debits+=debits;v.cariCount++;stats.cariRows++;
+        if(kind==="Satış"){v.salesCredits+=credits;if(!lastSale[platform]||date>lastSale[platform])lastSale[platform]=date;if(!firstSale[platform]||date<firstSale[platform])firstSale[platform]=date;}
+      }
+      dates.sort();cariDates.sort();
+      return {id:packUid(),createdAt:new Date().toISOString(),ledgerVersion:2,orderFiles:ledger.orderFiles,cariFiles:ledger.cariFiles,start:dates[0],end:dates.at(-1),cariStart:cariDates[0],cariEnd:cariDates.at(-1),lastSale,firstSale,stats,orderStatus,adjustments,
+        rows:[...days.values()].sort((a,b)=>a.date.localeCompare(b.date)||a.platform.localeCompare(b.platform,"tr"))};
+    }
+    // Deterministic, short IDs include material values; a changed issue becomes pending again.
+    function packIssueId(parts){
+      const s=JSON.stringify(parts);let a=2166136261,b=2246822519;
+      for(let i=0;i<s.length;i++){a=Math.imul(a^s.charCodeAt(i),16777619);b=Math.imul(b^(s.charCodeAt(i)+i),3266489917);}
+      return (a>>>0).toString(16).padStart(8,"0")+(b>>>0).toString(16).padStart(8,"0");
+    }
+    const packAuditCategories=["Cari satış / ciro farkı","İade / iptal","İndirim / stopaj / komisyon","Değişen kayıt","Mükerrer / kimlik kontrolü","Diğer kontrol"];
+    function buildPackageIssues(ledger,report){
+      const result=new Map(),cancelByDay=new Map(),reverseByDay=new Map(),refundCandidates=new Map();
+      const add=(parts,issue)=>{const id=packIssueId(parts);result.set(id,{id,...issue});};
+      for(const r of ledger.orders)if(r.status!=="teslim edildi"){
+        const k=packKey(r.date,r.platform);
+        if(packCancel(r)){const a=cancelByDay.get(k)||{count:0,total:0};a.count++;a.total+=r.amount;cancelByDay.set(k,a);}
+      }
+      for(const r of ledger.caris)if(r.platform&&r.date&&["İade","İptal"].includes(r.kind)){
+        const k=packKey(r.date,r.platform),a=reverseByDay.get(k)||{count:0,total:0};a.count++;a.total+=Math.abs(r.debits-r.credits);reverseByDay.set(k,a);
+        const dup=JSON.stringify([r.date,r.platform,r.kind,r.debits,r.credits,norm(r.desc)]);
+        const list=refundCandidates.get(dup)||[];list.push(r);refundCandidates.set(dup,list);
+      }
+      for(const r of report.rows){
+        const net=r.credits-r.debits,status=packStatus(r,report),missing=r.online>0&&r.salesCredits===0;
+        if(missing||r.online!==net&&(r.online>0||r.cariCount>0)||r.cariCount&&!r.orders){
+          const waiting=r.date>(report.lastSale[r.platform]||"")||!report.firstSale[r.platform];
+          const title=missing?(waiting?"Cari satış kaydı bekleniyor":"Cari satış satırı eksik olabilir"):!r.orders&&r.cariCount?"Cari hareket var, teslim edilen sipariş kaydı yok":"Online sipariş / cari net farkı";
+          add(["daily",r.date,r.platform,r.online,r.credits,r.debits,r.salesCredits,r.orders,status],{date:r.date,platform:r.platform,category:"Cari satış / ciro farkı",title,level:missing&&waiting?"Beklemede":"İncele",ref:"Gün / platform toplamı",amount:"Online "+packMoney(r.online)+" · Cari satış "+packMoney(r.salesCredits)+" · Cari net "+packMoney(net),
+            detail:"Online – cari net: "+packMoney(r.online-net)+". "+status+". Platformun ödeme takvimi, borç/alacak ve kesintilerini kontrol edin; kesin sipariş veya tahsilat eşleşmesi değildir.",source:"Günlük mutabakat"});
+        }
+        if(r.unknown){
+          add(["payment",r.date,r.platform,r.unknown],{date:r.date,platform:r.platform,category:"Diğer kontrol",title:"Ödeme tipi sınıflandırılamadı",level:"İncele",ref:"Gün / platform toplamı",amount:packMoney(r.unknown),detail:"Online veya kapıda olarak ayrılmayan tutarı sipariş sisteminde kontrol edin.",source:"Sipariş sistemi"});
+        }
+      }
+      for(const r of ledger.orders)if(r.status!=="teslim edildi"){
+        const context=reverseByDay.get(packKey(r.date,r.platform));
+        add(["order",r.key,packRecordSig(r)],{date:r.date,platform:r.platform,category:packCancel(r)?"İade / iptal":"Diğer kontrol",title:packCancel(r)?"Sipariş iptal / iade durumu":"Teslim edilmeyen sipariş",level:"İncele",ref:packRef(r),amount:packRecordAmounts(r),
+          detail:(context?("Aynı gün/platform "+context.count+" cari iade/iptal, toplam mutlak tutar "+packMoney(context.total)+". "):"Aynı gün/platform cari iade/iptal satırı görünmüyor. ")+"Cari ekstre toplu hareket içerdiğinden sipariş numarasıyla kesin eşleşme yapılmaz. Siparişin gerçekten iptal/teslim edilmediğini doğrulayın.",source:packSource(r)});
+      }
+      for(const r of ledger.caris){
+        const relevant=r.platform||/trendyol|yemek sepeti|migros|sanagelsin|tikla gelsin/.test(norm(r.desc));
+        if(!relevant||r.kind==="Satış"&&r.date&&r.platform)continue;
+        const reverse=["İade","İptal"].includes(r.kind),context=cancelByDay.get(packKey(r.date,r.platform));
+        const category=reverse?"İade / iptal":["İndirim","Stopaj","Dağıtılamayan hizmet/komisyon"].includes(r.kind)?"İndirim / stopaj / komisyon":"Diğer kontrol";
+        let detail=(r.desc||"Açıklama yok")+" · Neden kodu: "+(r.code||"—")+" · Cari kayıt tarihi: "+shortDate(r.post)+". ";
+        detail+=reverse?(context?"Aynı gün/platform sipariş sisteminde "+context.count+" iptal/iade, toplam "+packMoney(context.total)+". ":"Sipariş sisteminde aynı gün/platform iptal/iade satırı görünmüyor. ")+"Geç iade, kısmi iade veya yalnızca teslim edilmiş sipariş dışa aktarımı olabilir. Sipariş numarasıyla platformdan doğrulayın."
+          :"Ekstre açıklamasını, sözleşme/kesinti oranını veya ilgili belgeyi kontrol edin.";
+        add(["cari",r.key,packRecordSig(r),reverse?context?.count||0:0,reverse?context?.total||0:0],{date:packRecordDate(r),platform:r.platform||"Sınıflandırılamadı",category,title:reverse?"Cari "+r.kind.toLocaleLowerCase("tr-TR"):r.kind,level:"İncele",ref:packRef(r),amount:packRecordAmounts(r),detail,source:packSource(r)});
+      }
+      for(const [key,list] of refundCandidates)if(list.length>1){
+        const r=list[0],refs=list.map(packRef);
+        add(["refund-similarity",key,refs.sort()],{date:r.date,platform:r.platform,category:"Mükerrer / kimlik kontrolü",title:"Benzer iade/iptal satırları",level:"İncele",ref:refs.join(" · "),amount:packMoney(Math.abs(r.debits-r.credits))+" × "+list.length,detail:"Aynı tarih, açıklama ve tutara sahip farklı fişler var. Ayrı işlemler olabilir; platformdan doğrulayın. Otomatik silinmedi.",source:list.map(packSource).join(" · ")});
+      }
+      for(const a of ledger.duplicateAlerts){
+        const r=a.record;add(["duplicated-refund",r.key,packRecordSig(r)],{date:packRecordDate(r),platform:r.platform,category:"Mükerrer / kimlik kontrolü",title:"Aynı dosyada yinelenen iade/iptal",level:"İncele",ref:packRef(r),amount:packRecordAmounts(r),detail:"Aynı kimlik ve değer dosyada birden fazla bulunuyor; hesapta tek sayıldı. Kaynağı kontrol edin.",source:a.first+" / "+a.other});
+      }
+      for(const a of ledger.referenceAlerts){
+        const r=a.next;add(["reference",a.key],{date:packRecordDate(r),platform:r.platform||"Sınıflandırılamadı",category:"Mükerrer / kimlik kontrolü",title:"Aynı cari referansta farklı işlem günü",level:"İncele",ref:packRef(r),amount:packRecordAmounts(r),detail:"Aynı fiş/belge için eski günler: "+a.other.map(o=>shortDate(o.date)+" · "+o.amount).join(" / ")+". Yeni satır farklı gün olarak eklendi; eski satır silinmedi. Bir tarih düzeltmesi ise ilgili kaynak ekstreyi doğrulayın.",source:packSource(r)});
+      }
+      for(const c of ledger.history){
+        const r=c.next;add(["changed",c.id],{date:packRecordDate(r),platform:r.platform||"Sınıflandırılamadı",category:"Değişen kayıt",title:c.reason||"Kaynak satırı güncellendi",level:"İncele",ref:packRef(r),amount:"Eski: "+packRecordAmounts(c.old)+" → Yeni: "+packRecordAmounts(r),
+          detail:"Eski tarih: "+shortDate(packRecordDate(c.old))+" · Yeni tarih: "+shortDate(packRecordDate(r))+(r.type==="cari"?". Eski açıklama: "+c.old.desc+" / Yeni: "+r.desc:"")+". Aktarım sırasında yeni değer uygulanmıştır.",source:packSource(c.old)+" → "+packSource(r)});
+      }
+      return [...result.values()].sort((a,b)=>b.date.localeCompare(a.date)||a.category.localeCompare(b.category,"tr")||a.id.localeCompare(b.id));
+    }
+    function packReviewMap(report,reviews){
+      const out={};
+      for(const i of report.checks||[]){const r=reviews?.[i.id];if(r?.checkedAt)out[i.id]=r;}
+      return out;
+    }
+    function createPackageImport(orderFiles,cariFiles,oldLedger=null,oldReport=null,decisions={}){
+      const parsed=parsePackageRecords(orderFiles,cariFiles),merged=mergePackageRecords(oldLedger,parsed,decisions);
+      const report=aggregatePackageLedger(merged.ledger,merged.summary);
+      report.checks=buildPackageIssues(merged.ledger,report);
+      report.reviewed=packReviewMap(report,oldReport?.reviewed);
+      report.lastImport={...merged.summary,at:new Date().toISOString(),migrated:!!oldReport&&!oldLedger};
+      // Özet olarak kaydedilmiş eski raporun geçmişini yanlışlıkla eksiltmeyelim.
+      if(oldReport&&!oldLedger){
+        const rowMap=new Map(report.rows.map(r=>[packKey(r.date,r.platform),r])),rawOrders=new Map();
+        for(const r of merged.ledger.orders){const k=packKey(r.date,r.platform);rawOrders.set(k,(rawOrders.get(k)||0)+1);}
+        // Eski özetin satır sayıları da alt sınırdır: yalnızca günün varlığı yeterli değildir.
+        const missing=oldReport.rows.filter(r=>{
+          const key=packKey(r.date,r.platform),n=rowMap.get(key);
+          return (r.orders||r.cariCount||r.total||r.credits||r.debits)&&(!n||(rawOrders.get(key)||0)<(r.orders||0)||(n.cariCount||0)<(r.cariCount||0));
+        });
+        if(report.start>oldReport.start||report.end<oldReport.end||report.cariStart>oldReport.cariStart||report.cariEnd<oldReport.cariEnd||missing.length){
+          throw Error("Eski özet raporun tarih/gün-platform kapsamı yeni dosyalarda tam bulunmuyor. İlk geçiş için önceki raporu oluşturan TÜM sipariş ve cari dosyalarını yükleyin. Eski rapor korunuyor."+ (missing.length?" Eksik örnek: "+shortDate(missing[0].date)+" · "+missing[0].platform:""));
+        }
+      }
+      return {report,ledger:merged.ledger,changes:merged.changes,summary:merged.summary,pendingRefs:merged.pendingRefs};
+    }
+    // Önceki hesap fonksiyonunu da test/geri uyumluluk için muhafaza et.
+    function buildPackageReport(orderFiles,cariFiles){return createPackageImport(orderFiles,cariFiles).report;}
+    function packB64(bytes){
+      let out="";for(let i=0;i<bytes.length;i+=16384)out+=String.fromCharCode(...bytes.subarray(i,i+16384));return btoa(out);
+    }
+    async function packEncodeLedger(ledger){
+      const raw=JSON.stringify(ledger);
+      if(typeof CompressionStream!=="undefined"&&typeof DecompressionStream!=="undefined"){
+        const packed=await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+        return {ledgerEncoding:"gzip-base64",ledgerData:packB64(new Uint8Array(packed))};
+      }
+      return {ledgerEncoding:"json",ledgerData:raw};
+    }
+    async function packDecodeLedger(report){
+      if(!report||!report.ledgerVersion)return null;
+      if(!report.ledgerData)throw Error("Kayıtlı işlem arşivi eksik. Önceki rapor korunuyor.");
+      try{
+        if(report.ledgerEncoding==="json")return packLedgerValidate(JSON.parse(report.ledgerData));
+        if(report.ledgerEncoding==="gzip-base64"){
+          if(typeof DecompressionStream==="undefined")throw Error("Tarayıcı sıkıştırılmış arşivi desteklemiyor. Güncel Chrome, Edge veya Safari kullanın.");
+          const bytes=Uint8Array.from(atob(report.ledgerData),c=>c.charCodeAt(0));
+          const text=await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+          return packLedgerValidate(JSON.parse(text));
+        }
+        throw Error("Bilinmeyen arşiv biçimi.");
+      }catch(e){throw Error("İşlem arşivi açılamadı; kayıtlar korunuyor. "+e.message);}
+    }
+
+    function packStatus(r,report){
+      // İlk/son satış arasındaki günler, yalnızca dosyanın sipariş tarih aralığındaysa karşılaştırılır.
+      const first=report.firstSale[r.platform],last=report.lastSale[r.platform];
+      if(!first)return "Cari satış yok";
+      if(r.date<first)return "İlk cari satış öncesi";
+      if(r.date>last)return "Son cari satış sonrası";
+      if(r.date<report.start||r.date>report.end)return "Sipariş dosyası dışında";
+      if(r.unknown)return "Ödeme tipi kontrol";
+      if(!r.cariCount&&r.online)return "Cari satır yok (kapsam içinde)";
+      if(!r.orders&&r.cariCount)return "Sipariş satırı yok (kapsam içinde)";
+      return "Karşılaştırılabilir";
+    }
+    function packCalculated(r,report){
+      const net=r.credits-r.debits,status=packStatus(r,report);
+      // Ham fark daima gösterilir; karşılaştırılabilir fark ayrı tutulur.
+      const comparable=status==="Karşılaştırılabilir"||status.endsWith("(kapsam içinde)");
+      return {...r,net,raw:r.total-net,status,matched:comparable?r.online-net:null,matchedOnline:comparable?r.online:0,matchedNet:comparable?net:0,unmatchedOnline:comparable?0:r.online};
+    }
+    function packTotals(rows){
+      const total=packEmpty();let matchedOnline=0,matchedNet=0,unmatchedOnline=0,matchedCount=0,unmatchedCount=0,missingCount=0;
+      for(const r of rows){packAdd(total,r);matchedOnline+=r.matchedOnline;matchedNet+=r.matchedNet;unmatchedOnline+=r.unmatchedOnline;if(r.matched===null)unmatchedCount++;else matchedCount++;if(r.status?.endsWith("(kapsam içinde)"))missingCount++;}
+      const net=total.credits-total.debits;
+      return {...total,net,raw:total.total-net,matched:matchedCount?matchedOnline-matchedNet:null,matchedOnline,matchedNet,unmatchedOnline,matchedCount,unmatchedCount,missingCount};
+    }
+    let packageOrders=[],packageCaris=[],packageDraft=null,packageDraftScope="",packageBaseId="",packageBusy=false,packageNotice="",packageError=false;
+    let packageStart="",packageEnd="",packagePlatformFilter="all",packageDetail="daily",packageViewId="";
+    const currentPackage=()=>packageDraft&&packageDraftScope===roomScope()?packageDraft:(state.packageReport||null);
+    function packView(report){
+      if(!report)return {rows:[],total:packTotals([]),daily:[],platforms:[]};
+      if(packageViewId!==report.id){packageViewId=report.id;packageStart=report.start;packageEnd=report.end;packagePlatformFilter="all";packageDetail="daily";}
+      const rows=report.rows.filter(r=>r.date>=packageStart&&r.date<=packageEnd&&(packagePlatformFilter==="all"||r.platform===packagePlatformFilter)).map(r=>packCalculated(r,report));
+      const group=(key)=>{const m=new Map();for(const r of rows){if(!m.has(r[key]))m.set(r[key],[]);m.get(r[key]).push(r);}return [...m].map(([label,rs])=>({label,...packTotals(rs)}));};
+      return {rows,total:packTotals(rows),daily:group("date"),platforms:group("platform")};
+    }
+    function packAmountCell(value,{highlight=false}={}){
+      return `<td class="p-2 text-right whitespace-nowrap tabular-nums ${highlight?(value>0?"text-rose-700 font-bold":value<0?"text-emerald-700 font-bold":"font-bold"):""}">${value===null?"—":packMoney(value)}</td>`;
+    }
+    function packTableCells(r){
+      return [r.total,r.door,r.online,r.unknown,r.credits,r.debits,r.net].map(v=>packAmountCell(v)).join("")+packAmountCell(r.raw,{highlight:true})+packAmountCell(r.matched,{highlight:true});
+    }
+    const packHeaders=["Sipariş toplamı","Kapıda","Online","Diğer ödeme","Cari alacak","Cari borç","Cari net","Ham fark","Online fark (eşleşen)"];
+    let packageImportPreview=null,packagePreviewContext=null,packageReferenceDecisions={},packReviewBusy=false;
+    let packageCheckCache={id:"",scope:"",checks:null,loading:false,error:""};
+    let packAuditStatus="pending",packAuditCategory="all",packAuditPeriod="range",packAuditQuery="",packAuditPage=0,packChangePage=0;
+    function packageHasLedger(report){return !!(report?.ledgerVersion===2&&report.ledgerData);}
+    function resetPackagePreview(){
+      packageDraft=null;packageImportPreview=null;packagePreviewContext=null;packageReferenceDecisions={};packChangePage=0;
+    }
+    function packAvailableChecks(report){
+      if(Array.isArray(report?.checks))return report.checks;
+      return packageCheckCache.id===report?.id&&packageCheckCache.scope===roomScope()?packageCheckCache.checks:null;
+    }
+    function ensurePackageChecks(report){
+      if(!packageHasLedger(report)||Array.isArray(report.checks))return;
+      const scope=roomScope(),id=report.id;
+      if(packageCheckCache.id===id&&packageCheckCache.scope===scope)return;
+      const cache={id,scope,checks:null,loading:true,error:""};packageCheckCache=cache;
+      packDecodeLedger(report).then(ledger=>{cache.checks=buildPackageIssues(ledger,report);}).catch(e=>{cache.error=e.message;}).finally(()=>{
+        cache.loading=false;
+        if(packageCheckCache===cache&&roomScope()===scope&&activeTab==="paket")render();
+      });
+    }
+    const packReviewLabel=r=>r?.checkedAt?"Kontrol edildi":"Bekliyor";
+    function packReviewer(r){
+      if(!r?.checkedAt)return "—";
+      const person=state.partners.find(p=>p.id===r.partner);
+      let date="";try{date=new Date(r.checkedAt).toLocaleString("tr-TR",{timeZone:"Europe/Istanbul",dateStyle:"short",timeStyle:"short"});}catch{}
+      return (person?.name||r.partner||"Ortak")+" · "+date;
+    }
+    function renderPackageImportPreview(){
+      const p=packageImportPreview;if(!p)return "";
+      const rows=[["Sipariş",p.summary.order],["Cari",p.summary.cari]];
+      const changed=p.changes||[],start=packChangePage*30,end=start+30;
+      return `<section class="rounded-xl border border-teal-200 bg-teal-50 p-3 space-y-3">
+        <h3 class="font-bold text-sm text-teal-900">Aktarım önizlemesi · kayıt henüz yapılmadı</h3>
+        <div class="overflow-x-auto"><table class="w-full text-xs text-left"><thead class="text-slate-600"><tr><th class="p-2">Kaynak</th><th class="p-2 text-right">Yeni</th><th class="p-2 text-right">Güncellenen</th><th class="p-2 text-right">Değişmemiş</th><th class="p-2 text-right">Seçili dosyalarda tekrar</th><th class="p-2 text-right">Korunan eski</th></tr></thead><tbody>${rows.map(([label,s])=>`<tr class="border-t border-teal-100"><td class="p-2 font-semibold">${label}</td><td class="p-2 text-right font-bold text-teal-800">${s.added}</td><td class="p-2 text-right text-amber-800 font-bold">${s.changed}</td><td class="p-2 text-right">${s.unchanged}</td><td class="p-2 text-right">${s.duplicate}</td><td class="p-2 text-right">${s.kept}</td></tr>`).join("")}</tbody></table></div>
+        ${p.migrated?`<div class="rounded-lg bg-amber-100 text-amber-900 text-xs p-3"><b>İlk arşiv kurulumu.</b> Eski rapor yalnız özet değerleri içeriyor. Tüm geçmiş sipariş ve cari kaynak dosyalarını yüklediğinizden emin olun. Kapsam ve önceki satır adetleri kontrol edildi; kaynakta eksik işlem olmadığını doğrulamak için önceki ve yeni toplamları inceleyin.<br>Önceki sipariş: <b>${packMoney(p.oldTotal||0)}</b> · Yeni sipariş: <b>${packMoney(p.newTotal||0)}</b><br>Önceki cari net: <b>${packMoney(p.oldNet||0)}</b> · Yeni cari net: <b>${packMoney(p.newNet||0)}</b></div>`:""}
+        ${p.pendingRefs?.length?`<div class="rounded-lg bg-amber-100 text-amber-900 p-3 space-y-2"><div class="font-bold text-sm">Aynı fiş/belge için farklı gün: karar gerekli</div><p class="text-xs">Aynı referansın farklı günlü satırının yeni bir işlem mi, tarih düzeltmesi mi olduğunu doğrulayın. Seçimler uygulanana kadar kayıt yapılamaz.</p>${p.pendingRefs.map(a=>`<div class="bg-white rounded-lg p-2 text-xs"><b>${esc(packRef(a.next))} · ${shortDate(packRecordDate(a.next))} · ${esc(a.next.platform||"Cari")}</b><p>${esc(packRecordAmounts(a.next))}</p><select data-pack-ref-decision="${a.id}" class="w-full border border-slate-300 rounded-lg p-2 mt-2"><option value="">Karar seçin</option><option value="keep" ${packageReferenceDecisions[a.id]==="keep"?"selected":""}>Ayrı işlem — eski günleri koru, yeni satırı ekle</option>${a.candidates.map(o=>`<option value="${esc(o.key)}" ${packageReferenceDecisions[a.id]===o.key?"selected":""}>Tarih düzeltmesi — ${shortDate(packRecordDate(o))} ${esc(packRecordAmounts(o))} satırını değiştir</option>`).join("")}</select></div>`).join("")}<button id="packRefApply" type="button" class="bg-amber-800 text-white px-3 py-2 rounded-lg text-xs font-semibold" ${packageBusy?"disabled":""}>Kararları uygula ve önizlemeyi güncelle</button></div>`:""}
+        ${changed.length?`<details open><summary class="text-sm font-semibold cursor-pointer">Güncellenen ${changed.length} işlemi incele</summary><div class="overflow-x-auto mt-2"><table class="w-full text-xs text-left"><thead class="bg-white/80"><tr><th class="p-2">Tarih / referans</th><th class="p-2">Önceki kayıt</th><th class="p-2">Yeni kayıt</th></tr></thead><tbody class="divide-y divide-teal-100">${changed.slice(start,end).map(c=>`<tr><td class="p-2 font-semibold">${shortDate(packRecordDate(c.next))} · ${esc(c.next.platform||"Cari")}<br><span class="text-slate-500 break-all">${esc(packRef(c.next))}</span></td><td class="p-2">${esc(packRecordAmounts(c.old))}<br><span class="text-slate-500">${shortDate(packRecordDate(c.old))} · ${esc(packSource(c.old))}</span></td><td class="p-2 text-teal-900">${esc(packRecordAmounts(c.next))}<br><span class="text-slate-500">${esc(packSource(c.next))}</span></td></tr>`).join("")}</tbody></table></div>
+        ${changed.length>30?`<div class="flex items-center gap-2 text-xs mt-2"><button id="packChangePrev" type="button" ${start===0?"disabled":""} class="border border-slate-300 rounded px-3 py-1 disabled:opacity-40">Önceki</button><span>${start+1}–${Math.min(end,changed.length)} / ${changed.length}</span><button id="packChangeNext" type="button" ${end>=changed.length?"disabled":""} class="border border-slate-300 rounded px-3 py-1 disabled:opacity-40">Sonraki</button></div>`:""}</details>`:""}
+      </section>`;
+    }
+    function packCheckScopeRows(report,checks){
+      return (checks||[]).filter(i=>(packAuditPeriod==="all"||i.date>=packageStart&&i.date<=packageEnd)&&(packagePlatformFilter==="all"||i.platform===packagePlatformFilter));
+    }
+    function renderPackageAudit(report,draft){
+      if(!report.ledgerVersion)return `<section class="bg-amber-50 border border-amber-200 rounded-xl p-4 text-sm text-amber-900"><b>İşlem bazlı kontrol arşivi henüz kurulmadı.</b> Önceki rapor sadece özet içeriyor. Tarihli sipariş ve cari satırlarını kontrol edebilmek için eski kaynak dosyalarını bir kez yeniden yükleyin.</section>`;
+      ensurePackageChecks(report);
+      const checks=packAvailableChecks(report);
+      if(!checks){
+        const error=packageCheckCache.error||"";
+        return `<section class="bg-white rounded-xl border border-slate-200 p-4"><h3 class="font-bold text-sm">Kontrol ve İnceleme Listesi</h3><p class="text-sm mt-2 ${error?"text-rose-700":"text-slate-500"}">${esc(error||"İşlem arşivindeki kontrol kayıtları hazırlanıyor…")}</p>${error?'<button id="packRetryChecks" type="button" class="mt-2 border rounded-lg px-3 py-2 text-sm">Tekrar dene</button>':""}</section>`;
+      }
+      const scoped=packCheckScopeRows(report,checks),isChecked=i=>!!report.reviewed?.[i.id]?.checkedAt;
+      const done=scoped.filter(isChecked).length,query=norm(packAuditQuery);
+      const filtered=scoped.filter(i=>(packAuditStatus==="all"||(packAuditStatus==="checked")===isChecked(i))&&(packAuditCategory==="all"||i.category===packAuditCategory)&&(!query||norm([i.title,i.platform,i.ref,i.detail,i.source,i.amount].join(" ")).includes(query)));
+      const pageSize=25,maxPage=Math.max(0,Math.ceil(filtered.length/pageSize)-1);packAuditPage=Math.min(packAuditPage,maxPage);
+      const from=packAuditPage*pageSize,to=from+pageSize,visible=filtered.slice(from,to);
+      return `<section class="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2"><div><h3 class="font-bold text-base text-slate-900">Kontrol ve İnceleme Listesi</h3><p class="text-xs text-slate-500 mt-1">İadeler, iptaller, kesintiler, eksik satışlar ve değişen kayıtlar. Bu işaretler kesin mutabakat değil, kontrol gerektiren hususlardır.</p></div><div class="flex gap-2"><span class="bg-amber-50 text-amber-900 text-xs font-semibold rounded-lg p-2">${scoped.length-done} bekleyen</span><span class="bg-emerald-50 text-emerald-800 text-xs font-semibold rounded-lg p-2">${done} kontrol edildi</span></div></div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+          <label class="text-xs text-slate-600">Durum<select id="packAuditStatus" class="block w-full text-sm border rounded-lg p-2 bg-white"><option value="pending" ${packAuditStatus==="pending"?"selected":""}>Bekleyen</option><option value="checked" ${packAuditStatus==="checked"?"selected":""}>Kontrol edilen</option><option value="all" ${packAuditStatus==="all"?"selected":""}>Tümü</option></select></label>
+          <label class="text-xs text-slate-600">İşlem türü<select id="packAuditCategory" class="block w-full text-sm border rounded-lg p-2 bg-white"><option value="all">Tüm türler</option>${packAuditCategories.map(c=>`<option value="${esc(c)}" ${packAuditCategory===c?"selected":""}>${esc(c)}</option>`).join("")}</select></label>
+          <label class="text-xs text-slate-600">Tarih kapsamı<select id="packAuditPeriod" class="block w-full text-sm border rounded-lg p-2 bg-white"><option value="range" ${packAuditPeriod==="range"?"selected":""}>Rapor tarih aralığı</option><option value="all" ${packAuditPeriod==="all"?"selected":""}>Tüm arşiv</option></select></label>
+          <label class="text-xs text-slate-600">Fiş / sipariş / açıklama<input id="packAuditQuery" value="${esc(packAuditQuery)}" placeholder="Ara..." class="block w-full text-sm border rounded-lg p-2" type="search"></label>
+        </div>
+        ${draft?'<p class="text-xs bg-slate-100 rounded p-2">Önizleme modu: kontrol işaretleri için önce aktarımı kaydedin.</p>':""}
+        <p class="text-xs text-slate-500">${filtered.length} kayıt · Platform filtresi: ${packagePlatformFilter==="all"?"Tümü":esc(packagePlatformFilter)} · Cari günlük toplamlarındaki fark, tek başına hatalı sipariş veya kesin alacak anlamına gelmez.</p>
+        <div class="space-y-2">${visible.map(i=>{
+          const review=report.reviewed?.[i.id];
+          return `<article class="rounded-lg border ${review?"border-emerald-200 bg-emerald-50/60":"border-slate-200 bg-slate-50"} p-3">
+            <div class="flex flex-wrap items-start justify-between gap-2"><div class="min-w-0"><p class="text-xs text-slate-500">${shortDate(i.date)} · ${esc(i.platform)} · ${esc(i.category)}</p><h4 class="font-semibold text-sm mt-1">${esc(i.title)}</h4></div><span class="text-xs rounded-lg px-2 py-1 ${review?"bg-emerald-100 text-emerald-800":i.level==="Beklemede"?"bg-blue-100 text-blue-800":"bg-amber-100 text-amber-800"}">${review?"Kontrol edildi":esc(i.level)}</span></div>
+            <p class="font-semibold text-sm mt-2 break-words">${esc(i.amount)}</p><p class="text-xs text-slate-600 mt-1 break-words">Referans: ${esc(i.ref)}</p><p class="text-xs text-slate-600 mt-1 break-words">${esc(i.detail)}</p>
+            <div class="flex flex-wrap gap-2 items-end justify-between mt-2"><div class="text-xs text-slate-500 break-words min-w-0" style="max-width:100%">${esc(i.source)}${review?`<div class="text-emerald-900 font-semibold mt-1">${esc(packReviewer(review))}</div>`:""}</div>
+              <button data-pack-check="${i.id}" type="button" ${draft||packageBusy||packReviewBusy?"disabled":""} class="shrink-0 px-3 py-2 rounded-lg text-xs font-semibold disabled:opacity-40 ${review?"border border-slate-300 bg-white text-slate-700":"bg-teal-700 text-white"}">${review?"Kontrolü geri al":"Kontrol edildi"}</button></div>
+          </article>`;}).join("")||'<p class="text-center p-4 text-sm text-slate-500">Bu filtrede kontrol kaydı yok.</p>'}</div>
+        ${filtered.length>pageSize?`<div class="flex items-center justify-center gap-3 text-xs"><button id="packAuditPrev" type="button" ${from===0?"disabled":""} class="border rounded-lg px-3 py-1.5 disabled:opacity-40">‹ Önceki</button><span>${from+1}–${Math.min(to,filtered.length)} / ${filtered.length}</span><button id="packAuditNext" type="button" ${to>=filtered.length?"disabled":""} class="border rounded-lg px-3 py-1.5 disabled:opacity-40">Sonraki ›</button></div>`:""}
+        <p class="text-xs text-slate-500">Bir kayıt değişir veya günlük farkın dayanakları değişirse eski kontrol işareti geçerli sayılmaz; yeni durum yeniden incelenir.</p>
+      </section>`;
+    }
+    const packUtf8Size=o=>new TextEncoder().encode(JSON.stringify(o)).byteLength;
+    function guardPackageSize(report,room){
+      // Mevcut oda dokümanının Firestore sınırına karşı muhafazakâr ön kontrol.
+      if(packUtf8Size(report)>740000||room&&packUtf8Size({...room,packageReport:report})>900000)throw Error("Paket işlem arşivi mevcut bulut oda depolama sınırına yaklaştı. Eski kayıtlar silinmedi ve yeni aktarım kaydedilmedi. Arşiv için ayrı Firestore depolaması planlanmalı.");
+    }
+    async function persistPackageReview(issueId,reportId,scope,checked,partner){
+      if(scope!==roomScope())throw Error("Bulut odası değişti.");
+      const current=state.packageReport,checks=packAvailableChecks(current);
+      if(current?.id!==reportId||!checks?.some(i=>i.id===issueId))throw Error("Kontrol kaydı değişti. Raporu tekrar açın.");
+      const apply=latest=>{
+        if(latest?.id!==reportId)throw Error("Başka bir ortak yeni dosya yüklemiş. Kontrol listesini yeniden açın.");
+        const reviewed={...(latest.reviewed||{})};
+        if(checked)reviewed[issueId]={partner,checkedAt:new Date().toISOString()};
+        else delete reviewed[issueId];
+        return {...latest,reviewed};
+      };
+      if((state.cloudConfig?.firebaseJson||"").trim()){
+        if(cloudConnecting||!cloudDb||!cloudRoomRef||!cloudAuth?.currentUser)throw Error("Bulut bağlantısı hazır değil; kontrol kaydedilmedi.");
+        const sdk=window.__FIREBASE_SDK__,ref=cloudRoomRef,db=cloudDb;let committed=null;
+        await sdk.runTransaction(db,async tx=>{
+          const snap=await tx.get(ref);if(!snap.exists())throw Error("Bulut odası bulunamadı.");
+          const latest=snap.data(),report=apply(latest.packageReport);
+          guardPackageSize(report,latest);
+          committed={...latest,packageReport:report};tx.update(ref,{packageReport:report,updatedAt:new Date().toISOString()});
+        });
+        if(ref===cloudRoomRef&&scope===roomScope()&&committed)applyCloudData(committed);
+      }else{
+        const report=apply(state.packageReport);guardPackageSize(report,state);
+        const next={...state,packageReport:report};localStorage.setItem(STORAGE_KEY,JSON.stringify(next));state=next;
+      }
+    }
+
+    function renderPackageTab(){
+      const report=currentPackage(),v=packView(report),draft=!!packageDraft&&packageDraftScope===roomScope(),platforms=report?[...new Set([...PACK_PLATFORMS,...report.rows.map(r=>r.platform)])]:PACK_PLATFORMS;
+      const filesHtml=files=>files.length?files.map(f=>esc(f.name)).join(" · "):"Dosya seçilmedi";
+      const disabled=packageBusy||packReviewBusy?"disabled":"";
+      const hasArchive=packageHasLedger(state.packageReport);
+      const canAnalyze=hasArchive?(packageOrders.length||packageCaris.length):(packageOrders.length&&packageCaris.length);
+      const totals=v.total;
+      const inputCls="border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white";
+      const tableHead=`<tr><th class="p-2 whitespace-nowrap">Tarih / platform</th>${packHeaders.map(h=>`<th class="p-2 text-right whitespace-nowrap">${h}</th>`).join("")}<th class="p-2 whitespace-nowrap">Durum</th></tr>`;
+      const tableRow=(label,r,status,cls="")=>`<tr class="${cls}"><td class="p-2 font-semibold whitespace-nowrap">${esc(label)}</td>${packTableCells(r)}<td class="p-2 text-xs text-slate-500 whitespace-nowrap">${esc(status)}</td></tr>`;
+      const kpi=(label,value,cls,note)=>`<div class="rounded-xl border border-slate-200 bg-white p-3"><div class="text-xs text-slate-500">${label}</div><div class="text-lg font-bold tabular-nums ${cls}">${value===null?"—":packMoney(value)}</div><p class="text-xs text-slate-500 mt-1">${note}</p></div>`;
+      return `<section class="bg-white border border-slate-200 rounded-xl p-4 space-y-4">
+        <div><h2 class="text-lg font-bold">Paket Servis Mutabakatı</h2><p class="text-sm text-slate-500 mt-1">Sipariş sistemi ve TAB Gıda cari ekstrelerini yükleyerek günlük / platform bazında kontrol edin.</p></div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div class="border border-slate-200 bg-slate-50 rounded-xl p-3"><label for="packOrders" class="font-semibold text-sm">1. Restoran sipariş sistemi (DC Orders)</label><input id="packOrders" type="file" accept=".xls,.xlsx" multiple ${disabled} class="block w-full mt-2 text-sm"/><p class="mt-2 text-xs text-slate-500 break-words">${filesHtml(packageOrders)}</p></div>
+          <div class="border border-slate-200 bg-slate-50 rounded-xl p-3"><label for="packCaris" class="font-semibold text-sm">2. Cari ekstreler (birden fazla seçilebilir)</label><input id="packCaris" type="file" accept=".xls,.xlsx" multiple ${disabled} class="block w-full mt-2 text-sm"/><p class="mt-2 text-xs text-slate-500 break-words">${filesHtml(packageCaris)}</p></div>
+        </div>
+        <div class="flex flex-wrap gap-2"><button id="packAnalyze" type="button" ${packageBusy||packReviewBusy||!canAnalyze?"disabled":""} class="bg-teal-700 text-white px-4 py-2 rounded-lg font-semibold text-sm disabled:opacity-40">${packageBusy?"İşleniyor…":"Dosyaları Karşılaştır"}</button>
+        ${draft?`<button id="packSave" type="button" ${packageImportPreview?.pendingRefs?.length?"disabled":disabled} class="bg-slate-800 text-white px-4 py-2 rounded-lg text-sm font-semibold disabled:opacity-40">Aktarımı Kaydet</button><button id="packDiscard" type="button" ${disabled} class="border border-slate-300 px-4 py-2 rounded-lg text-sm">Önizlemeyi iptal et</button>`:""}</div>
+        <p class="text-xs text-slate-500">İlk kurulumda tüm geçmiş sipariş ve cari dosyalarını birlikte yükleyin. Sonraki aktarımlarda yalnızca yeni veya güncellenmiş dosyayı seçebilirsiniz. Dosyada bulunmayan eski satırlar korunur; aynı kimlikli değişiklikler önizlemede gösterilir. Birbiriyle çelişen aynı kimlikli iki kaynak satırı seçilirse aktarım durur. Ciro, gider ve sermaye kayıtları değişmez.</p>
+        ${hasArchive?'<p class="text-xs text-teal-800 font-semibold">İşlem arşivi hazır · tek dosya grubuyla güncelleme yapılabilir.</p>':state.packageReport?'<p class="text-xs bg-amber-50 text-amber-900 p-2 rounded">Eski paket raporu yalnızca özet içeriyor. İlk arşiv kurulumu için geçmiş bütün dosyaları bir kez yükleyin.</p>':""}
+        ${renderPackageImportPreview()}
+        ${packageNotice?`<div role="status" class="text-sm rounded-lg p-3 ${packageError?"bg-rose-50 text-rose-800":"bg-teal-50 text-teal-800"}">${esc(packageNotice)}</div>`:""}
+      </section>
+      ${!report?`<section class="bg-white rounded-xl border border-slate-200 p-6 text-center"><h3 class="font-semibold">Henüz paket raporu yok</h3><p class="text-sm text-slate-500 mt-1">İlk kurulumda iki dosya grubunu seçip karşılaştırın.</p></section>`:`
+      <section class="bg-white rounded-xl border border-slate-200 p-4 space-y-3">
+        <div class="flex flex-wrap justify-between items-start gap-2"><div><h3 class="font-bold">${draft?"Önizleme · Henüz kaydedilmedi":"Kaydedilmiş paket raporu"}</h3><p class="text-xs text-slate-500 mt-1">Sipariş kapsamı: ${shortDate(report.start)} – ${shortDate(report.end)} · Cari kayıt tarihleri: ${shortDate(report.cariStart)} – ${shortDate(report.cariEnd)}</p></div><button id="packExport" type="button" class="bg-emerald-700 text-white px-3 py-2 rounded-lg text-sm">Excel'e Aktar</button></div>
+        <div class="flex flex-wrap gap-3 items-end">
+          <div><label class="block text-xs font-semibold text-slate-500 mb-1" for="packStart">Başlangıç</label><input id="packStart" type="date" class="${inputCls}" value="${packageStart}"/></div>
+          <div><label class="block text-xs font-semibold text-slate-500 mb-1" for="packEnd">Bitiş</label><input id="packEnd" type="date" class="${inputCls}" value="${packageEnd}"/></div>
+          <div><label class="block text-xs font-semibold text-slate-500 mb-1" for="packPlatform">Platform</label><select id="packPlatform" class="${inputCls}"><option value="all">Tümü</option>${platforms.map(p=>`<option value="${esc(p)}" ${p===packagePlatformFilter?"selected":""}>${esc(p)}</option>`).join("")}</select></div>
+          <div><label class="block text-xs font-semibold text-slate-500 mb-1" for="packDetail">Görünüm</label><select id="packDetail" class="${inputCls}"><option value="daily" ${packageDetail==="daily"?"selected":""}>Günlük toplam</option><option value="platform" ${packageDetail==="platform"?"selected":""}>Gün + platform</option></select></div>
+        </div>
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          ${kpi("Restoran sipariş toplamı",totals.total,"text-blue-700","Teslim edilen tüm paketler")}
+          ${kpi("Cari net",totals.net,"text-teal-700","Alacak − borç")}
+          ${kpi("Ham fark",totals.raw,totals.raw>0?"text-rose-700":"text-emerald-700","Tüm sipariş − cari net")}
+          ${kpi("Eşleşen online fark",totals.matched,totals.matched>0?"text-rose-700":"text-emerald-700","Online − net (eşleşen gün/platform)")}
+        </div>
+        <p class="text-xs text-slate-500">Ham fark, kapıda tahsilatları ve henüz cariye yansımamış satışları da içerir; doğrudan tahsil edilecek alacak değildir. Eşleşen online fark yalnızca her platformun ilk ve son cari satış tarihi ile sipariş dosyasının kesiştiği günleri kapsar; kapsam içindeki eksik hareketler farkta gösterilir. Karşılaştırma dışında kalan online: <b>${packMoney(totals.unmatchedOnline)}</b>. Diğer ödeme tipleri: <b>${packMoney(totals.unknown)}</b>.</p>
+      </section>
+      <section class="bg-white rounded-xl border border-slate-200 p-4 space-y-3"><h3 class="font-bold text-sm">Platform özeti · seçili dönem</h3><div class="overflow-x-auto"><table class="w-full text-xs text-left"><thead class="bg-slate-100 text-slate-600">${tableHead}</thead><tbody class="divide-y divide-slate-100">${v.platforms.map(r=>tableRow(r.label,r,report.lastSale[r.label]?"Son cari satış: "+shortDate(report.lastSale[r.label]):"Cari satış yok")).join("")||'<tr><td colspan="11" class="p-3 text-slate-400">Kayıt bulunamadı.</td></tr>'}</tbody><tfoot class="bg-slate-100 font-semibold">${tableRow("TOPLAM",totals,totals.unmatchedCount+" kontrol dışı gün/platform")}</tfoot></table></div></section>
+      <section class="bg-white rounded-xl border border-slate-200 p-4 space-y-3"><h3 class="font-bold text-sm">Günlük mutabakat</h3><div class="overflow-x-auto"><table class="w-full text-xs text-left"><thead class="bg-slate-100 text-slate-600">${tableHead}</thead><tbody class="divide-y divide-slate-100">
+        ${packageDetail==="platform"?v.rows.map(r=>tableRow(shortDate(r.date)+" · "+r.platform,r,r.status)).join(""):v.daily.map(r=>tableRow(shortDate(r.label),r,[r.unmatchedCount?r.unmatchedCount+" platform kapsam dışı":"",r.missingCount?r.missingCount+" eksik satır (kapsam içinde)":""] .filter(Boolean).join(" · ")||"Karşılaştırılabilir")).join("")}
+        ${!v.rows.length?'<tr><td colspan="11" class="p-3 text-slate-400">Bu filtrede kayıt bulunamadı.</td></tr>':""}
+        </tbody><tfoot class="bg-slate-800 text-white">${tableRow("GENEL TOPLAM",totals,"","pack-total-row")}</tfoot></table></div></section>
+      ${renderPackageAudit(report,draft)}
+      <section class="bg-white rounded-xl border border-slate-200 p-4 space-y-2"><h3 class="font-bold text-sm">Dosya kontrolü ve ayrı tutulan işlemler</h3>
+        <p class="text-xs text-slate-600 break-words">Sipariş: ${report.orderFiles.map(esc).join(" · ")}<br>Cari: ${report.cariFiles.map(esc).join(" · ")}</p>
+        <p class="text-xs text-slate-600">${report.stats.orderRows} teslim edilen sipariş · ${report.stats.cariRows} tarihli ilgili cari satır · ${report.stats.orderDuplicates} değişmemiş/tekrar sipariş ve ${report.stats.cariDuplicates} değişmemiş/tekrar cari satır atlandı (son aktarım) · ${report.stats.skippedOrders} teslim edilmemiş sipariş hariç · ${report.stats.otherCari} paket dışı cari satır hariç · ${report.stats.unknownPayments} diğer ödeme tipi.</p>
+        <p class="text-xs text-slate-500">Cari hareketler açıklamadaki işlem gününe göre (deftere kayıt tarihi değil) eşleştirilir. Her iki dosyada da hareket bulunmayan günler listelenmez. İade, indirim, iptal, düzeltme ve stopaj ilgili günün borç/alacak hesabına işlenir. Tarihsiz / ortak komisyon ve QR-kiosk bedelleri günlük farktan ayrı tutulur; aşağıdaki kayıtlar yüklenen tüm dosyalar içindir.</p>
+        ${report.adjustments.length?`<details><summary class="text-sm text-teal-700 cursor-pointer font-semibold">Günlük rapora dağıtılmayan ${report.adjustments.length} hareketi göster</summary><div class="overflow-x-auto mt-2"><table class="w-full text-xs"><thead class="bg-slate-100"><tr><th class="text-left p-2">Kayıt tarihi</th><th class="text-left p-2">Platform / açıklama</th><th class="text-right p-2">Borç</th><th class="text-right p-2">Alacak</th></tr></thead><tbody>${report.adjustments.map(a=>`<tr class="border-b"><td class="p-2 whitespace-nowrap">${shortDate(a.post)}</td><td class="p-2">${esc(a.platform)} · ${esc(a.kind)}<br>${esc(a.desc)}</td>${packAmountCell(a.debits)}${packAmountCell(a.credits)}</tr>`).join("")}</tbody></table></div></details>`:""}
+      </section>`}`;
+    }
+    async function persistPackageReport(report,baseId,scope){
+      if(scope!==roomScope())throw Error("Bulut odası değişti. Dosyaları yeniden yükleyin.");
+      if(report.ledgerVersion&&!report.ledgerData)throw Error("İşlem arşivi hazırlanmadı; kayıt yapılamadı.");
+      const checks=report.checks||[];
+      const toSaved=latest=>{
+        if((latest?.id||"")!==baseId)throw Error("Başka bir ortak raporu güncellemiş. Dosyaları tekrar karşılaştırın.");
+        const saved={...report,reviewed:packReviewMap(report,latest?.reviewed||{})};
+        // Kontrol satırları arşivden tekrar oluşturulur; Firestore'a ikinci bir kopya yazılmaz.
+        delete saved.checks;
+        return saved;
+      };
+      if((state.cloudConfig?.firebaseJson||"").trim()){
+        if(cloudConnecting||!cloudDb||!cloudRoomRef||!cloudAuth?.currentUser)throw Error("Bulut bağlantısı hazır değil; veri kaydedilmedi.");
+        const sdk=window.__FIREBASE_SDK__,ref=cloudRoomRef,db=cloudDb;let committed=null;
+        await sdk.runTransaction(db,async tx=>{
+          const snap=await tx.get(ref);if(!snap.exists())throw Error("Bulut odası bulunamadı.");
+          const latest=snap.data(),saved=toSaved(latest.packageReport);guardPackageSize(saved,latest);
+          committed={...latest,packageReport:saved};tx.update(ref,{packageReport:saved,updatedAt:new Date().toISOString()});
+        });
+        if(ref===cloudRoomRef&&scope===roomScope()&&committed){packageCheckCache={id:report.id,scope,checks,loading:false,error:""};applyCloudData(committed);}
+      }else{
+        const saved=toSaved(state.packageReport);guardPackageSize(saved,state);
+        const next={...state,packageReport:saved};
+        localStorage.setItem(STORAGE_KEY,JSON.stringify(next));state=next;
+        packageCheckCache={id:report.id,scope,checks,loading:false,error:""};
+      }
+    }
+    async function exportPackageExcel(){
+      const report=currentPackage();if(!report)return;
+      const v=packView(report),toRow=(label,r,status)=>[label,r.total/100,r.door/100,r.online/100,r.unknown/100,r.credits/100,r.debits/100,r.net/100,r.raw/100,r.matched===null?null:r.matched/100,status];
+      try{
+        await loadImportScript("https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js","XLSX");
+        const wb=XLSX.utils.book_new(),head=["Tarih / Platform",...packHeaders,"Durum"];
+        const add=(name,rows)=>{const ws=XLSX.utils.aoa_to_sheet(rows);ws["!cols"]=[{wch:38},...Array.from({length:9},()=>({wch:20})),{wch:34}];XLSX.utils.book_append_sheet(wb,ws,name);};
+        add("Platform özeti",[head,...v.platforms.map(r=>toRow(r.label,r,"Son cari satış: "+shortDate(report.lastSale[r.label]))),toRow("TOPLAM",v.total,"")]);
+        add("Günlük toplam",[head,...v.daily.map(r=>toRow(r.label,r,r.unmatchedCount+" platform kontrol dışı")),toRow("TOPLAM",v.total,"")]);
+        add("Gün ve platform",[head,...v.rows.map(r=>toRow(r.date+" · "+r.platform,r,r.status)),toRow("TOPLAM",v.total,"")]);
+        add("Hesap yöntemi",[["Dönem",packageStart+" – "+packageEnd],["Ham fark","Tüm teslim edilen sipariş − (Cari alacak − borç)"],["Online fark","Online sipariş − cari net; yalnızca ilk/son cari satış ve sipariş kapsamı içindeki günler, belirsiz ödeme tipleri hariç"],["Pozitif fark","Sipariş kaydı cari netten büyük; tahsil edilecek kesin tutar değildir"],["Cari tarih","Açıklamadaki işlem tarihi; tarihsiz ve ortak bedeller ayrı tutulur"]]);
+        add("Ayrı cari hareketler",[["Kayıt tarihi","Platform","Tür","Açıklama","Borç","Alacak"],...report.adjustments.map(a=>[a.post,a.platform,a.kind,a.desc,a.debits/100,a.credits/100])]);
+        let checks=packAvailableChecks(report);
+        if(report.ledgerVersion&&!checks)checks=buildPackageIssues(await packDecodeLedger(report),report);
+        if(checks)add("Kontrol listesi",[["Tarih","Platform","Tür","Kontrol","Referans","Tutar / kayıt","Açıklama","Kaynak","Durum","Kontrol eden","Kontrol zamanı"],...packCheckScopeRows(report,checks).map(i=>{
+          const reviewed=report.reviewed?.[i.id];return [i.date,i.platform,i.category,i.title,i.ref,i.amount,i.detail,i.source,packReviewLabel(reviewed),reviewed?.partner||"",reviewed?.checkedAt||""];
+        })]);
+        XLSX.writeFile(wb,"paket_mutabakat_"+packageStart+"_"+packageEnd+".xlsx");
+      }catch(e){packageNotice="Excel oluşturulamadı: "+e.message;packageError=true;render();}
+    }
+    async function preparePackageDraft(context,decisions={}){
+      const {orders,caris,oldLedger,oldReport,scope,baseId}=context;
+      const built=createPackageImport(orders,caris,oldLedger,oldReport,decisions);
+      const {report,ledger,changes,summary,pendingRefs}=built;
+      Object.assign(report,await packEncodeLedger(ledger));
+      if(scope!==roomScope()||(state.packageReport?.id||"")!==baseId)throw Error("Oda veya kayıtlı rapor değişti. Dosyaları tekrar karşılaştırın.");
+      const totalRows=r=>({total:(r?.rows||[]).reduce((sum,d)=>sum+d.total,0),net:(r?.rows||[]).reduce((sum,d)=>sum+d.credits-d.debits,0)});
+      const before=totalRows(oldReport),after=totalRows(report);
+      packageImportPreview={summary,changes,pendingRefs,migrated:!!oldReport&&!oldLedger,oldTotal:before.total,oldNet:before.net,newTotal:after.total,newNet:after.net};
+      packageDraft=report;packageDraftScope=scope;packageBaseId=baseId;packagePreviewContext=context;packChangePage=0;packAuditPage=0;
+      packageNotice=pendingRefs.length?"Aynı fiş/belge numarasının farklı işlem günü için kararınızı bekliyoruz. Kayıt yapılmadı.":"Aktarım hazır. Yeni ve değişen satırları kontrol ederek kaydedin.";packageError=false;
+    }
+    function bindPackageEvents(){
+      const get=id=>document.getElementById(id);
+      get("packOrders")?.addEventListener("change",e=>{packageOrders=[...e.target.files];resetPackagePreview();packageNotice="";packageError=false;render();});
+      get("packCaris")?.addEventListener("change",e=>{packageCaris=[...e.target.files];resetPackagePreview();packageNotice="";packageError=false;render();});
+      get("packAnalyze")?.addEventListener("click",async()=>{
+        const archived=packageHasLedger(state.packageReport);
+        if(packageBusy||packReviewBusy||!(archived?(packageOrders.length||packageCaris.length):(packageOrders.length&&packageCaris.length)))return;
+        const scope=roomScope(),oldReport=state.packageReport,baseId=oldReport?.id||"",orderFiles=[...packageOrders],cariFiles=[...packageCaris];
+        resetPackagePreview();
+        packageBusy=true;packageNotice="Dosyalar ve arşiv okunuyor…";packageError=false;render();
+        try{
+          const [orders,caris,oldLedger]=await Promise.all([Promise.all(orderFiles.map(readPackageSheets)),Promise.all(cariFiles.map(readPackageSheets)),packDecodeLedger(oldReport)]);
+          if(scope!==roomScope())throw Error("Oda değişti. Dosyaları tekrar seçin.");
+          if((state.packageReport?.id||"")!==baseId)throw Error("Başka bir ortak raporu güncelledi. Dosyaları tekrar karşılaştırın.");
+          await preparePackageDraft({orders,caris,oldLedger,oldReport,scope,baseId});
+        }catch(e){packageNotice=e.message||"Dosya okunamadı.";packageError=true;}
+        finally{packageBusy=false;render();}
+      });
+      document.querySelectorAll("[data-pack-ref-decision]").forEach(el=>el.addEventListener("change",e=>{packageReferenceDecisions[el.dataset.packRefDecision]=e.target.value;}));
+      get("packRefApply")?.addEventListener("click",async()=>{
+        if(packageBusy||!packagePreviewContext)return;
+        if(packageImportPreview.pendingRefs.some(x=>!packageReferenceDecisions[x.id])){packageNotice="Her farklı gün için karar seçin.";packageError=true;render();return;}
+        packageBusy=true;packageNotice="Kararlar uygulanıyor…";packageError=false;render();
+        try{await preparePackageDraft(packagePreviewContext,packageReferenceDecisions);}
+        catch(e){packageNotice=e.message;packageError=true;}
+        finally{packageBusy=false;render();}
+      });
+      get("packDiscard")?.addEventListener("click",()=>{if(packageBusy)return;resetPackagePreview();packageNotice="Önizleme iptal edildi. Kayıtlı arşiv değişmedi.";packageError=false;render();});
+      get("packSave")?.addEventListener("click",async()=>{
+        if(packageBusy||packReviewBusy||!packageDraft||packageDraftScope!==roomScope()||packageImportPreview?.pendingRefs?.length)return;
+        const preview=packageImportPreview;
+        if(preview?.migrated&&!confirm("İlk işlem arşivini kuruyorsunuz. Önceki raporun tüm geçmiş kaynak dosyalarını yeniden yüklediğinizi ve önizlemeyi kontrol ettiğinizi onaylıyor musunuz?"))return;
+        if(preview?.changes.length&&!confirm(preview.changes.length+" kayıt yeni kaynak değerleriyle güncellenecek. Önizlemeyi doğruladınız mı?"))return;
+        const report=packageDraft,scope=packageDraftScope,base=packageBaseId;
+        packageBusy=true;packageNotice="İşlem arşivi kaydediliyor…";packageError=false;render();
+        try{
+          await persistPackageReport(report,base,scope);resetPackagePreview();packageOrders=[];packageCaris=[];
+          packageNotice="Yeni/değişen kayıtlar aktarıldı. Dosyada olmayan eski kayıtlar korundu. "+((state.cloudConfig?.firebaseJson||"").trim()?"Bulut odasına yansıtıldı.":"Bu cihazda saklandı.");
+        }
+        catch(e){packageNotice=e.message;packageError=true;}
+        finally{packageBusy=false;render();}
+      });
+      get("packStart")?.addEventListener("change",e=>{if(importDate(e.target.value)){packageStart=e.target.value;if(packageStart>packageEnd)packageEnd=packageStart;packAuditPage=0;render();}});
+      get("packEnd")?.addEventListener("change",e=>{if(importDate(e.target.value)){packageEnd=e.target.value;if(packageEnd<packageStart)packageStart=packageEnd;packAuditPage=0;render();}});
+      get("packPlatform")?.addEventListener("change",e=>{packagePlatformFilter=e.target.value;packAuditPage=0;render();});
+      get("packDetail")?.addEventListener("change",e=>{packageDetail=e.target.value;render();});
+      get("packExport")?.addEventListener("click",exportPackageExcel);
+      get("packChangePrev")?.addEventListener("click",()=>{packChangePage=Math.max(0,packChangePage-1);render();});
+      get("packChangeNext")?.addEventListener("click",()=>{packChangePage++;render();});
+      get("packAuditPrev")?.addEventListener("click",()=>{packAuditPage=Math.max(0,packAuditPage-1);render();});
+      get("packAuditNext")?.addEventListener("click",()=>{packAuditPage++;render();});
+      get("packAuditStatus")?.addEventListener("change",e=>{packAuditStatus=e.target.value;packAuditPage=0;render();});
+      get("packAuditCategory")?.addEventListener("change",e=>{packAuditCategory=e.target.value;packAuditPage=0;render();});
+      get("packAuditPeriod")?.addEventListener("change",e=>{packAuditPeriod=e.target.value;packAuditPage=0;render();});
+      get("packAuditQuery")?.addEventListener("input",e=>{packAuditQuery=e.target.value;packAuditPage=0;const pos=e.target.selectionStart;render();const field=get("packAuditQuery");field?.focus();try{field?.setSelectionRange(pos,pos);}catch{};});
+      get("packRetryChecks")?.addEventListener("click",()=>{packageCheckCache={id:"",scope:"",checks:null,loading:false,error:""};render();});
+      document.querySelectorAll("[data-pack-check]").forEach(el=>el.addEventListener("click",async()=>{
+        if(packageBusy||packReviewBusy||packageDraft)return;
+        const report=state.packageReport,id=el.dataset.packCheck;if(!report?.id)return;
+        const scope=roomScope(),checked=!report.reviewed?.[id]?.checkedAt,partner=activePartner,scroll=window.scrollY||0;
+        packReviewBusy=true;packageNotice="Kontrol durumu kaydediliyor…";packageError=false;render();
+        try{await persistPackageReview(id,report.id,scope,checked,partner);packageNotice=checked?"İşlem kontrol edildi olarak kaydedildi.":"Kontrol işareti kaldırıldı.";}
+        catch(e){packageNotice=e.message;packageError=true;alert("Kontrol kaydedilemedi: "+e.message);}
+        finally{packReviewBusy=false;render();window.scrollTo?.(0,scroll);}
+      }));
+    }
+
     function render() {
       const rep = computeReport();
       const invs = computePartnerInvestments();
@@ -701,6 +1496,7 @@
             <div class="max-w-6xl mx-auto px-4 flex gap-1 text-xs sm:text-sm font-medium">
               ${[
                 ["rapor", "Rapor Ekranı"],
+                ["paket", "Paket Raporu"],
                 ["ciro", "Ciro Girişi"],
                 ["gider", "Gider Girişi"],
                 ["odeme", "İleri Tarihli Ödeme"],
@@ -715,6 +1511,7 @@
 
         <main class="max-w-6xl mx-auto px-4 py-5 space-y-5">
           ${activeTab === "rapor" ? renderRaporTab(rep) : ""}
+          ${activeTab === "paket" ? renderPackageTab() : ""}
           ${activeTab === "ciro" ? renderCiroTab() : ""}
           ${activeTab === "gider" ? renderGiderTab() : ""}
           ${activeTab === "odeme" ? renderOdemeTab() : ""}
@@ -735,7 +1532,7 @@
             <input id="repDateInput" type="date" value="${reportDate}" class="border border-slate-300 rounded-lg px-3 py-1.5 text-sm" />
           </div>
           <div>
-            <label class="block text-xs font-semibold text-slate-500 mb-1">Rapor Ayı (Aylık Gelir/Gider & Haftalar)</label>
+            <label class="block text-xs font-semibold text-slate-500 mb-1">Rapor Ayı (Aylık Takvim & Gelir/Gider)</label>
             <input id="repMonthInput" type="month" value="${reportMonth}" class="border border-slate-300 rounded-lg px-3 py-1.5 text-sm" />
           </div>
         </div>
@@ -842,6 +1639,7 @@
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Gelir − Gider</div><b class="text-base ${netTotal >= 0 ? "text-emerald-700" : "text-rose-700"}">${fmtTL(netTotal)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Fiş / Fiş Başı</div><b class="text-base">${tickets.toLocaleString("tr-TR")} / ${ticketedCount ? fmtTL(rangeAverageTicket) : "—"}</b></div>
             </div>
+            ${renderRevenueCalendar()}
             <div class="overflow-x-auto"><table class="w-full text-xs sm:text-sm text-left"><thead class="bg-slate-100 text-slate-600"><tr><th class="p-2">Tarih</th><th class="p-2 text-right">Restoran</th><th class="p-2 text-right">Paket Servis</th><th class="p-2 text-right">Satış Cirosu</th><th class="p-2 text-right">Sermaye</th><th class="p-2 text-right">Toplam Gelir</th><th class="p-2 text-right">Fiş</th><th class="p-2 text-right">Fiş Başı</th></tr></thead><tbody class="divide-y divide-slate-100">${rows.map(r => `<tr><td class="p-2">${r.date}</td><td class="p-2 text-right">${fmtTL(r.restaurant)}</td><td class="p-2 text-right">${fmtTL(r.delivery)}</td><td class="p-2 text-right">${fmtTL(r.sales)}</td><td class="p-2 text-right text-indigo-700">${fmtTL(r.capital)}</td><td class="p-2 text-right font-semibold">${fmtTL(r.incomeTotal)}</td><td class="p-2 text-right">${r.tickets}</td><td class="p-2 text-right">${r.tickets ? fmtTL(r.average) : "—"}</td></tr>`).join("") || `<tr><td colspan="8" class="p-4 text-center text-slate-400">Bu tarih aralığında gelir kaydı yok.</td></tr>`}</tbody></table></div>`;
           })()}
         </section>
@@ -1882,8 +2680,10 @@
       if (dInp) dInp.addEventListener("change", e => { reportDate = e.target.value || todayStr(); render(); });
 
       const mInp = document.getElementById("repMonthInput");
-      if (mInp) mInp.addEventListener("change", e => { reportMonth = e.target.value || currentMonthStr(); render(); });
+      if (mInp) mInp.addEventListener("change", e => selectReportMonth(e.target.value || calendarToday().slice(0,7)));
 
+      bindCalendarEvents();
+      if(activeTab==="paket")bindPackageEvents();
       const rangeStartInp = document.getElementById("rangeStartInput");
       if (rangeStartInp) rangeStartInp.addEventListener("change", e => {
         rangeStart = e.target.value || rangeStart;
@@ -2058,6 +2858,7 @@
         saveCloudBtn.addEventListener("click", () => {
           const roomVal = (document.getElementById("roomIdInput")?.value || "sirket-odasi-01").trim();
           const fbVal = (document.getElementById("fbJsonInput")?.value || "").trim();
+          if(roomVal!==state.cloudConfig.roomId || fbVal!==state.cloudConfig.firebaseJson){packageOrders=[];packageCaris=[];resetPackagePreview();packageCheckCache={id:"",scope:"",checks:null,loading:false,error:""};packageNotice="";packageViewId="";state.packageReport=null;}
           state.cloudConfig.roomId = roomVal || "sirket-odasi-01";
           state.cloudConfig.firebaseJson = fbVal;
           saveLocal();
