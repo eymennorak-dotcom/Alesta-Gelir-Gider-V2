@@ -2827,4 +2827,95 @@
               p.status = "Ödendi";
               s.expenses.push({
                 id: "e_" + Date.now(),
-     
+                date: todayStr(),
+                category: p.category || "Diğer Giderler",
+                desc: "Planlı Ödeme: " + p.title,
+                partner: activePartner,
+                amount: Number(p.amount) || 0
+              });
+            }
+          });
+        });
+      });
+
+      document.querySelectorAll("[data-del-pay]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          updateAndSync(s => { s.scheduledPayments = s.scheduledPayments.filter(x => x.id !== btn.dataset.delPay); });
+        });
+      });
+
+      const capForm = document.getElementById("capForm");
+      if (capForm) capForm.addEventListener("submit", e => {
+        e.preventDefault();
+        const fd = new FormData(capForm);
+        const targetPartner = fd.get("partner");
+        const type = fd.get("type");
+        const desc = fd.get("desc");
+        const date = fd.get("date");
+        const rawAmt = Number(fd.get("amount")) || 0;
+        updateAndSync(s => {
+          if (targetPartner === "ALL_4") {
+            const share = rawAmt / 4;
+            s.partners.forEach((p, idx) => {
+              s.capitalMovements.push({
+                id: "c_" + Date.now() + "_" + idx,
+                date,
+                partner: p.id,
+                type,
+                desc: (desc || "4 Ortak Eşit İşlem") + " (4'e bölündü)",
+                amount: share
+              });
+            });
+          } else {
+            s.capitalMovements.push({
+              id: "c_" + Date.now(),
+              date,
+              partner: targetPartner,
+              type,
+              desc,
+              amount: rawAmt
+            });
+          }
+        });
+      });
+
+      document.querySelectorAll("[data-del-cap]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          updateAndSync(s => { s.capitalMovements = s.capitalMovements.filter(x => x.id !== btn.dataset.delCap); });
+        });
+      });
+
+      document.querySelectorAll(".p-edit").forEach(inp => {
+        inp.addEventListener("change", () => {
+          const idx = Number(inp.dataset.pIdx);
+          const field = inp.dataset.pField;
+          updateAndSync(s => {
+            s.partners[idx][field] = field === "initialInvestment" ? (Number(inp.value) || 0) : inp.value;
+          });
+        });
+      });
+
+      const saveCloudBtn = document.getElementById("saveCloudBtn");
+      if (saveCloudBtn) {
+        saveCloudBtn.addEventListener("click", () => {
+          const roomVal = (document.getElementById("roomIdInput")?.value || "sirket-odasi-01").trim();
+          const fbVal = (document.getElementById("fbJsonInput")?.value || "").trim();
+          if(roomVal!==state.cloudConfig.roomId || fbVal!==state.cloudConfig.firebaseJson){packageOrders=[];packageCaris=[];resetPackagePreview();packageCheckCache={id:"",scope:"",checks:null,loading:false,error:""};packageNotice="";packageViewId="";state.packageReport=null;}
+          state.cloudConfig.roomId = roomVal || "sirket-odasi-01";
+          state.cloudConfig.firebaseJson = fbVal;
+          saveLocal();
+          connectCloudListener();
+        });
+      }
+    }
+
+    window.addEventListener("firebase-sdk-ready", () => {
+      connectCloudListener();
+      render();
+    });
+
+    connectCloudListener();
+    render();
+  </script>
+</body>
+</html>
