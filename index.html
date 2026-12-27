@@ -10,9 +10,9 @@
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-    import { getFirestore, doc, setDoc, onSnapshot, runTransaction, getDoc } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+    import { getFirestore, doc, setDoc, onSnapshot, runTransaction, getDoc, getDocFromServer } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
     import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
-    window.__FIREBASE_SDK__ = { initializeApp, getFirestore, doc, setDoc, onSnapshot, runTransaction, getDoc, getAuth, signInAnonymously, onAuthStateChanged };
+    window.__FIREBASE_SDK__ = { initializeApp, getFirestore, doc, setDoc, onSnapshot, runTransaction, getDoc, getDocFromServer, getAuth, signInAnonymously, onAuthStateChanged };
     window.dispatchEvent(new Event("firebase-sdk-ready"));
   </script>
   <style>
@@ -227,6 +227,11 @@
     }
 
     async function updateAndSync(mutator) {
+      if(backupBusy)return;
+      ordinarySyncWrites++;
+      try{return await updateAndSyncInner(mutator);}finally{ordinarySyncWrites--;}
+    }
+    async function updateAndSyncInner(mutator) {
       // Bulut bağlıysa son sunucu verisini transaction içinde okuyup değiştir.
       // Böylece farklı cihazlardan eş zamanlı eklenen kayıtların birbirini ezme riski azalır.
       if (cloudDb && cloudRoomRef && cloudAuth?.currentUser) {
@@ -1595,6 +1600,321 @@
       }));
     }
 
+    // Tam yedek: yalnızca kayıtlı uygulama verisi (parola, Firebase config ve
+    // oturum bilgisi yok). Bulut modunda cihaz önbelleği yerine sunucu okunur.
+    const BACKUP_FORMAT = "burger-king-finans-tam-yedek";
+    const BACKUP_VERSION = 1;
+    const BACKUP_ARRAYS = ["partners","revenues","expenses","scheduledPayments","capitalMovements","deletedImportedExpenses"];
+    const BACKUP_LABELS = ["Ortak","Gelir / ciro (sermaye dahil)","Gider","Planlı ödeme","Yatırım / kâr hareketi","Silinen aktarım kaydı"];
+    const BACKUP_MAX_FILE = 8*1024*1024;
+    let backupBusy=false, backupMessage="", backupError=false, backupPreview=null, backupLastSize=null, ordinarySyncWrites=0;
+
+    function backupPlain(v){return v!==null&&typeof v==="object"&&Object.getPrototypeOf(v)===Object.prototype;}
+    function backupAssert(ok,msg){if(!ok)throw Error(msg);}
+    // Stable serialization for checksums and optimistic comparison; preserve
+    // array ordering, every field, and reject non-JSON values instead of losing them.
+    function backupCanonical(v,depth=0){
+      backupAssert(depth<=60,"Yedek yapısı çok derin.");
+      if(v===null||typeof v==="string"||typeof v==="boolean")return JSON.stringify(v);
+      if(typeof v==="number"){backupAssert(Number.isFinite(v),"Geçersiz sayı.");return JSON.stringify(v);}
+      if(Array.isArray(v))return "["+v.map(x=>backupCanonical(x,depth+1)).join(",")+"]";
+      backupAssert(backupPlain(v),"Desteklenmeyen veri tipi; yedek oluşturulmadı.");
+      const keys=Object.keys(v).sort();
+      backupAssert(!keys.some(k=>["__proto__","constructor","prototype"].includes(k)),"Güvensiz veri alanı.");
+      return "{"+keys.map(k=>JSON.stringify(k)+":"+backupCanonical(v[k],depth+1)).join(",")+"}";
+    }
+    async function backupHash(v){
+      backupAssert(!!globalThis.crypto?.subtle,"Bütünlük kontrolü için güvenli bağlantı (HTTPS) ve güncel tarayıcı gerekli.");
+      const b=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(backupCanonical(v)));
+      return Array.from(new Uint8Array(b),x=>x.toString(16).padStart(2,"0")).join("");
+    }
+    function backupProject(){
+      const raw=(state.cloudConfig?.firebaseJson||"").trim();
+      if(!raw)return {mode:"local",projectId:"",roomId:(state.cloudConfig?.roomId||"sirket-odasi-01").trim()};
+      const cfg=JSON.parse(raw);
+      backupAssert(typeof cfg.projectId==="string"&&cfg.projectId.trim(),"Firebase proje kimliği geçersiz.");
+      return {mode:"cloud",projectId:cfg.projectId,roomId:(state.cloudConfig?.roomId||"sirket-odasi-01").trim()};
+    }
+    function backupTargetLabel(s){return s.mode==="cloud"?s.projectId+" / "+s.roomId:"Bu cihaz / "+s.roomId;}
+    function backupIdentity(s){return JSON.stringify([s.mode,s.projectId,s.roomId]);}
+    function backupMetaKey(source){return STORAGE_KEY+"_backup_date_"+encodeURIComponent(backupIdentity(source));}
+    function backupLastDate(source){try{return localStorage.getItem(backupMetaKey(source))||"";}catch{return "";}}
+    function backupNoteDate(source,date){try{localStorage.setItem(backupMetaKey(source),date);}catch{/* Download is independent of reminder storage. */}}
+    function backupDateText(date){
+      if(!date||!Number.isFinite(Date.parse(date)))return "Henüz yok";
+      return new Date(date).toLocaleString("tr-TR",{timeZone:"Europe/Istanbul",dateStyle:"medium",timeStyle:"short"});
+    }
+    function backupTimeName(date){
+      const parts=new Intl.DateTimeFormat("sv-SE",{timeZone:"Europe/Istanbul",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).formatToParts(new Date(date));
+      const get=t=>parts.find(p=>p.type===t)?.value||"00";
+      return get("year")+"-"+get("month")+"-"+get("day")+"_"+get("hour")+"-"+get("minute")+"-"+get("second");
+    }
+    function backupExtract(raw){
+      backupAssert(backupPlain(raw),"Kayıtlı veri biçimi geçersiz.");
+      const data={};
+      for(const k of BACKUP_ARRAYS){
+        // Bu alan eski uygulamalarda henüz oluşmamış olabilir.
+        const value=k==="deletedImportedExpenses"&&!Object.hasOwn(raw,k)?[]:raw[k];
+        backupAssert(Array.isArray(value),k+" kayıtları eksik veya geçersiz.");
+        data[k]=structuredClone(value);
+      }
+      data.packageReport=Object.hasOwn(raw,"packageReport")?structuredClone(raw.packageReport):null;
+      return data;
+    }
+    function backupValidDate(s){return typeof s==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(s)&&Number.isFinite(Date.parse(s+"T00:00:00Z"));}
+    function backupValidateData(d){
+      backupCanonical(d);
+      backupAssert(backupPlain(d)&&Object.keys(d).length===7&&BACKUP_ARRAYS.every(k=>Array.isArray(d[k]))&&Object.hasOwn(d,"packageReport"),"Tam yedek alanları eksik veya uyumsuz.");
+      backupAssert(d.partners.length===4,"Dört ortak kaydı bulunmalı.");
+      for(const k of BACKUP_ARRAYS){
+        const ids=new Set();
+        for(const row of d[k]){
+          backupAssert(backupPlain(row),"Hatalı kayıt: "+k);
+          const id=k==="deletedImportedExpenses"?row.importKey:row.id;
+          backupAssert(typeof id==="string"&&id.length>0&&!ids.has(id),"Eksik veya mükerrer kayıt kimliği: "+k);
+          ids.add(id);
+          if(k==="partners"){
+            backupAssert(typeof row.name==="string"&&typeof row.role==="string"&&Number.isFinite(row.initialInvestment),"Ortak kaydı geçersiz.");
+          }else{
+            backupAssert(Number.isFinite(row.amount)&&backupValidDate(k==="scheduledPayments"?row.dueDate:row.date),"Tarih veya tutar geçersiz: "+k);
+            backupAssert(typeof row.partner==="string","Ortak bilgisi geçersiz: "+k);
+            const required=k==="revenues"?["channel"]:k==="scheduledPayments"?["title","category","status"]:k==="capitalMovements"?["type"]:["category"];
+            backupAssert(required.every(a=>typeof row[a]==="string"),"Eksik kayıt bilgisi: "+k);
+            if(k==="revenues"&&row.ticketCount!==undefined)backupAssert(Number.isFinite(row.ticketCount),"Fiş adedi geçersiz.");
+          }
+        }
+      }
+      const p=d.packageReport;
+      if(p!==null){
+        backupAssert(backupPlain(p)&&typeof p.id==="string"&&Array.isArray(p.rows)&&Array.isArray(p.orderFiles)&&Array.isArray(p.cariFiles)&&Array.isArray(p.adjustments)&&backupPlain(p.stats)&&backupPlain(p.lastSale)&&backupPlain(p.firstSale),"Paket / cari raporu eksik veya geçersiz.");
+        backupAssert(p.rows.every(r=>backupPlain(r)&&backupValidDate(r.date)&&typeof r.platform==="string"),"Paket günlük kayıtları geçersiz.");
+        if(p.ledgerVersion)backupAssert(p.ledgerVersion===2&&["gzip-base64","json"].includes(p.ledgerEncoding)&&typeof p.ledgerData==="string"&&p.ledgerData.length>0,"Paket işlem arşivi eksik veya uyumsuz.");
+      }
+      return d;
+    }
+    async function backupValidateArchive(d){
+      if(d.packageReport?.ledgerVersion)await packDecodeLedger(d.packageReport);
+    }
+    function backupOtherBusy(){return cloudConnecting||ordinarySyncWrites>0||revenueEditBusy||expenseWriteBusy||expenseDeleteBusy||packageBusy||packReviewBusy||importBusy;}
+    function backupAssertTarget(target){
+      backupAssert(target.scope===roomScope()&&backupIdentity(target.source)===backupIdentity(backupProject()),"Oda veya proje değişti. İşlemi yeniden başlatın.");
+      if(target.source.mode==="cloud")backupAssert(target.ref===cloudRoomRef&&target.db===cloudDb&&!!cloudAuth?.currentUser&&!cloudConnecting,"Bulut bağlantısı değişti. Yeniden deneyin.");
+    }
+    async function backupReadTarget(){
+      const source=backupProject(),scope=roomScope();
+      if(source.mode==="cloud"){
+        backupAssert(!cloudConnecting&&cloudDb&&cloudRoomRef&&cloudAuth?.currentUser,"Canlı bulut bağlantısı hazır değil. Yedek için önce bağlantıyı kurun; önbellek kullanılmayacak.");
+        const db=cloudDb,ref=cloudRoomRef,sdk=window.__FIREBASE_SDK__;
+        const target={source,scope,db,ref};
+        const snap=await sdk.getDocFromServer(ref);
+        backupAssertTarget(target);
+        backupAssert(!snap.metadata.fromCache&&!snap.metadata.hasPendingWrites,"Sunucuda doğrulanmış veri alınamadı. Bağlantıyı kontrol edin.");
+        const raw=snap.exists()?snap.data():null;
+        return {...target,raw,data:raw===null?null:backupExtract(raw),fingerprint:raw===null?null:await backupHash(raw)};
+      }
+      // Yerel modda da yalnızca kaydedilmiş cihaz verisini al; örnek veriyi
+      // hiç kaydetmemiş bir cihazda yedek olarak sunma.
+      const stored=localStorage.getItem(STORAGE_KEY);
+      const raw=stored?JSON.parse(stored):null;
+      const data=raw===null?null:backupExtract(raw);
+      return {source,scope,raw,data,fingerprint:raw===null?null:await backupHash(raw)};
+    }
+    async function backupMake(target){
+      backupAssert(target.data!==null,"Bu hedefte kaydedilmiş uygulama verisi bulunamadı.");
+      const data=backupValidateData(target.data);
+      await backupValidateArchive(data);
+      const content={format:BACKUP_FORMAT,version:BACKUP_VERSION,createdAt:new Date().toISOString(),source:target.source,data};
+      return {...content,sha256:await backupHash(content)};
+    }
+    async function backupParse(text){
+      let x;try{x=JSON.parse(text);}catch{throw Error("Dosya geçerli JSON değil.");}
+      backupAssert(backupPlain(x)&&Object.keys(x).length===6&&x.format===BACKUP_FORMAT&&x.version===BACKUP_VERSION,"Bu dosya desteklenen tam yedek biçiminde değil.");
+      backupAssert(typeof x.createdAt==="string"&&Number.isFinite(Date.parse(x.createdAt))&&backupPlain(x.source)&&["cloud","local"].includes(x.source.mode)&&typeof x.source.projectId==="string"&&typeof x.source.roomId==="string"&&x.source.roomId.length>0,"Yedek tarih veya kaynak bilgisi geçersiz.");
+      backupAssert(typeof x.sha256==="string"&&/^[a-f0-9]{64}$/.test(x.sha256),"Yedek bütünlük bilgisi eksik.");
+      const {sha256,...content}=x;
+      backupAssert(await backupHash(content)===sha256,"Yedek dosyası değişmiş veya bozulmuş (SHA-256 uyuşmuyor).");
+      backupValidateData(x.data);
+      await backupValidateArchive(x.data);
+      return x;
+    }
+    function backupDownload(envelope,prefix="finans_tam_yedek"){
+      const name=prefix+"_"+backupTimeName(envelope.createdAt)+".json";
+      const url=URL.createObjectURL(new Blob([JSON.stringify(envelope,null,2)],{type:"application/json;charset=utf-8"}));
+      const a=document.createElement("a");a.href=url;a.download=name;document.body.appendChild(a);
+      try{a.click();}finally{a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);}
+      return name;
+    }
+    const backupSizeBytes=o=>new TextEncoder().encode(JSON.stringify(o)).byteLength;
+    function backupCount(d,k){return d===null?"—":d[k].length.toLocaleString("tr-TR");}
+    function backupPackCount(d){
+      if(!d)return "—";
+      const p=d.packageReport;if(!p)return "Yok";
+      return p.rows.length+" günlük/platform satırı · "+(p.ledgerVersion?"İşlem arşivi dahil":"Özet")+" · "+Object.keys(p.reviewed||{}).length+" kontrol";
+    }
+    function backupTotal(d,k){return !d?"—":fmtTL(d[k].reduce((s,r)=>s+r.amount,0));}
+    async function backupExport(){
+      if(backupBusy)return;
+      if(backupOtherBusy()){backupMessage="Devam eden kayıt işleminin tamamlanmasını bekleyin.";backupError=true;render();return;}
+      backupBusy=true;backupError=false;backupMessage="Kayıtlı veri okunuyor ve doğrulanıyor…";render();
+      try{
+        const target=await backupReadTarget(),envelope=await backupMake(target);
+        backupAssertTarget(target);
+        const name=backupDownload(envelope);
+        backupLastSize={key:backupIdentity(target.source),bytes:backupSizeBytes(target.source.mode==="cloud"?target.raw:target.data),at:envelope.createdAt};
+        backupNoteDate(target.source,envelope.createdAt);
+        backupMessage=name+" indirmesi başlatıldı. İndirilenler klasörünü kontrol edip dosyayı güvenli bir yerde saklayın.";
+      }catch(e){backupError=true;backupMessage="Yedek alınamadı: "+(e.message||e);}
+      finally{backupBusy=false;render();}
+    }
+    async function backupSelect(file){
+      if(backupBusy||!file)return;
+      if(backupOtherBusy()){backupMessage="Devam eden kayıt işleminin tamamlanmasını bekleyin.";backupError=true;render();return;}
+      backupPreview=null;backupBusy=true;backupError=false;backupMessage="Dosya ve mevcut kayıtlar kontrol ediliyor…";render();
+      try{
+        backupAssert(file.size<=BACKUP_MAX_FILE,"Dosya çok büyük veya uygun bir tam yedek değil.");
+        const envelope=await backupParse(await file.text()),target=await backupReadTarget();
+        backupAssertTarget(target);
+        // Compare actual application data, not timestamp / JSON key order.
+        const same=target.data!==null&&backupCanonical(target.data)===backupCanonical(envelope.data);
+        backupPreview={envelope,target,same,preSaved:false,confirmed:false,typed:""};
+        backupMessage=same?"Yedek ve mevcut kayıtlar aynı. Geri yüklemeye gerek yok.":"Önizleme hazır. Henüz hiçbir kayıt değiştirilmedi.";
+      }catch(e){backupError=true;backupMessage="Dosya açılamadı: "+(e.message||e);}
+      finally{backupBusy=false;render();}
+    }
+    async function backupPreRestore(){
+      if(!backupPreview||backupBusy||backupPreview.same)return;
+      const p=backupPreview;
+      backupBusy=true;backupError=false;p.preSaved=false;p.confirmed=false;p.typed="";backupMessage="Geri yükleme öncesi mevcut veri doğrulanıyor…";render();
+      try{
+        const fresh=await backupReadTarget();backupAssertTarget(p.target);
+        backupAssert(fresh.fingerprint===p.target.fingerprint,"Önizlemeden sonra mevcut veri değişti. Dosyayı yeniden seçin.");
+        if(fresh.data!==null){
+          const envelope=await backupMake(fresh);backupAssertTarget(p.target);
+          const name=backupDownload(envelope,"finans_geri_yukleme_oncesi");
+          backupMessage=name+" indirmesi başlatıldı. Dosyayı sakladığınızı onaylayın.";
+        }else backupMessage="Hedefte daha önce kaydedilmiş veri yok.";
+        p.preSaved=true;
+      }catch(e){backupError=true;backupMessage="Güvenlik yedeği alınamadı: "+(e.message||e);}
+      finally{backupBusy=false;render();}
+    }
+    function backupResetDrafts(){
+      packageOrders=[];packageCaris=[];resetPackagePreview();
+      packageCheckCache={id:"",scope:"",checks:null,loading:false,error:""};
+      packageNotice="";packageViewId="";
+      revenueEditSession=null;revenueEditNotice="";expenseEditId=null;selectedExpenseIds.clear();
+      expenseDeleteNotice="";importRows=[];importMessage="";importFileName="";importScope="";
+    }
+    async function backupRestore(){
+      const p=backupPreview;
+      if(backupBusy||!p||p.same||!p.preSaved||!p.confirmed||p.typed!=="YÜKLE")return;
+      if(backupOtherBusy()){backupError=true;backupMessage="Devam eden kayıt işleminin tamamlanmasını bekleyin.";render();return;}
+      if(!confirm("UYARI: "+backupTargetLabel(p.target.source)+" hedefindeki kayıtlar yedek tarihindeki kayıtlarla değiştirilecek. Yedekten sonraki değişiklikler geri alınacak. Diğer ortakların ekranı da güncellenecek. Devam edilsin mi?"))return;
+      backupBusy=true;backupError=false;backupMessage="Geri yükleniyor; sayfayı kapatmayın…";render();
+      let committed=false;
+      try{
+        const target=p.target;backupAssertTarget(target);
+        const data=backupValidateData(p.envelope.data);
+        if(target.source.mode==="cloud"){
+          const {db,ref}=target,sdk=window.__FIREBASE_SDK__;
+          // Transaction compares the exact snapshot checked before the safety
+          // backup. A concurrent write aborts; never append or partially merge
+          // arrays / nested package reports. Preserve unrelated room metadata.
+          await sdk.runTransaction(db,async tx=>{
+            backupAssertTarget(target);
+            const snap=await tx.get(ref),raw=snap.exists()?snap.data():null;
+            const fingerprint=raw===null?null:await backupHash(raw);
+            backupAssert(fingerprint===target.fingerprint,"Mevcut kayıtlar değişti. Geri yükleme iptal edildi; dosyayı yeniden seçin.");
+            tx.set(ref,{...(raw||{}),...data,updatedAt:new Date().toISOString()});
+          });
+          committed=true;
+          backupAssertTarget(target);
+          // Read the committed cloud state instead of trusting local cache.
+          // If refresh fails, report that the server transaction succeeded.
+          const verified=await sdk.getDocFromServer(ref);
+          backupAssert(verified.exists()&&!verified.metadata.fromCache&&!verified.metadata.hasPendingWrites,"Sunucu yeniden okunamadı.");
+          const live=backupExtract(verified.data());
+          backupAssert(backupCanonical(live)===backupCanonical(data),"Geri yüklemeden sonra sunucuda başka bir güncelleme algılandı.");
+          backupResetDrafts();
+          applyCloudData(verified.data());
+          syncStatus="Bulut senkronize · Yedekten geri yüklendi";
+        }else{
+          // Only modify local persistent data after checking that it has not
+          // changed since preview. Keep cloud config/device settings untouched.
+          const current=localStorage.getItem(STORAGE_KEY),raw=current?JSON.parse(current):null;
+          const fingerprint=raw===null?null:await backupHash(raw);
+          backupAssert(fingerprint===target.fingerprint&&localStorage.getItem(STORAGE_KEY)===current,"Cihazdaki kayıtlar değişti. Dosyayı yeniden seçin.");
+          backupAssertTarget(target);
+          const next={...state,...structuredClone(data)};
+          localStorage.setItem(STORAGE_KEY,JSON.stringify(next));
+          committed=true;state=next;backupResetDrafts();syncStatus="Yerel Mod · Yedekten geri yüklendi";
+        }
+        backupPreview=null;
+        backupLastSize=null;
+        backupMessage="Geri yükleme tamamlandı ve doğrulandı. Kayıtlar eklenmedi, yedek tarihindeki kayıtlarla değiştirildi.";
+      }catch(e){
+        backupError=true;
+        backupMessage=(committed?"Geri yükleme kaydedildi, ancak son doğrulama / yerel güncelleme tamamlanamadı. Sayfayı yenileyip kayıtları kontrol edin: ":"Geri yükleme tamamlanamadı; kayıtları kontrol edin ve yeniden önizleyin: ")+(e.message||e);
+        backupPreview=null;
+      }finally{backupBusy=false;render();}
+    }
+    function renderBackupReminder(){
+      let last="";try{last=backupLastDate(backupProject());}catch{return "";}
+      if(last&&Date.now()-Date.parse(last)<7*86400000)return "";
+      return '<button type="button" data-tab="yedek" class="tab-btn text-amber-200 underline text-xs whitespace-nowrap">Yedekleme hatırlatması</button>';
+    }
+    function renderBackupTab(){
+      let source=null;try{source=backupProject();}catch{}
+      const last=source?backupLastDate(source):"",due=!last||Date.now()-Date.parse(last)>=7*86400000,p=backupPreview;
+      const size=backupLastSize&&source&&backupLastSize.key===backupIdentity(source)?backupLastSize:null;
+      const disabled=backupBusy?"disabled":"";
+      const fmtKB=n=>(n/1024).toLocaleString("tr-TR",{maximumFractionDigits:1})+" KB";
+      const buttonClass="rounded-lg px-4 py-2 text-sm font-semibold disabled:opacity-40 disabled:cursor-not-allowed";
+      const different=p&&backupIdentity(p.envelope.source)!==backupIdentity(p.target.source);
+      return `
+        <section class="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
+          <div><h2 class="font-bold text-lg text-slate-900">Tam yedek al</h2><p class="text-sm text-slate-600 mt-1">Gelir ve sermaye girişleri, giderler, planlı ödemeler, ortak yatırımları, paket / cari işlem arşivi, kontrol işaretleri ve silinen aktarım kayıtları tek JSON dosyasına alınır. Tarih filtresi uygulanmaz.</p></div>
+          <div class="grid sm:grid-cols-2 gap-3 text-sm">
+            <div class="bg-slate-50 rounded-lg p-3 break-words"><p class="text-xs text-slate-500">Yedek kaynağı</p><b>${source?esc(backupTargetLabel(source)):"Bağlantı ayarlarını kontrol edin"}</b><p class="text-xs text-slate-500 mt-1">${source?.mode==="cloud"?"Doğrudan Firebase sunucusu · önbellek kullanılmaz":"Yerel mod · sadece bu cihazdaki kayıtlar"}</p></div>
+            <div class="${due?"bg-amber-50 text-amber-900":"bg-emerald-50 text-emerald-900"} rounded-lg p-3"><p class="text-xs">Son yedek indirme isteği (bu cihaz)</p><b>${esc(backupDateText(last))}</b><p class="text-xs mt-1">${due?"Haftalık yedek zamanı geldi.":"Haftalık yedek güncel."}</p></div>
+          </div>
+          <button id="backupDownloadBtn" type="button" ${disabled} class="${buttonClass} bg-teal-700 text-white">Tam yedek al (.json)</button>
+          <p class="text-xs text-slate-500">Firebase ayarları, şifreler, oturumlar ve yüklenip henüz kaydedilmemiş dosyalar dahil değildir. Dosya finansal kayıt içerir; güvenli bir yerde saklayın. İndirme ücretsiz uygulama işlemlerini kullanır; ayrıca ücretli yedekleme hizmeti açılmaz.</p>
+          ${size?`<div class="border rounded-lg p-3 text-sm ${size.bytes>=750000?"bg-amber-50 border-amber-300":"bg-slate-50 border-slate-200"}"><b>Son okunan veri boyutu: ${fmtKB(size.bytes)}</b><p class="text-xs text-slate-600 mt-1">JSON boyutu yaklaşık göstergedir; Firestore'un gerçek doküman boyutu ve kota ekranı farklı olabilir. ${size.bytes>=750000?"Tek doküman sınırına yaklaşılmış olabilir; arşivi ayrı dokümanlara taşıma planı yapılmalı.":""}</p></div>`:""}
+        </section>
+        <section class="bg-white rounded-xl border border-slate-200 p-4 sm:p-5 space-y-4">
+          <div><h2 class="font-bold text-lg text-slate-900">Yedekten geri yükle</h2><p class="text-sm text-slate-600 mt-1">Yalnızca güvendiğiniz, bu programdan alınmış JSON yedeklerini seçin. Seçmek kayıtları değiştirmez.</p></div>
+          <label class="inline-block bg-slate-900 text-white cursor-pointer ${buttonClass} ${backupBusy?"opacity-40":""}">Yedek dosyası seç<input id="backupFile" type="file" accept=".json,application/json" class="sr-only" ${disabled}></label>
+          ${p?`<div class="border border-slate-300 rounded-xl p-3 space-y-3">
+            <div class="flex flex-wrap justify-between items-start gap-2"><div><h3 class="font-semibold text-sm">Geri yükleme önizlemesi</h3><p class="text-xs text-slate-600 break-words">Yedek: ${esc(backupDateText(p.envelope.createdAt))} · ${esc(backupTargetLabel(p.envelope.source))}<br>Hedef: ${esc(backupTargetLabel(p.target.source))}</p></div><button id="backupCancel" type="button" ${disabled} class="text-sm underline text-slate-600">İptal</button></div>
+            ${different?'<p class="rounded-lg bg-rose-50 border border-rose-200 p-3 text-sm text-rose-800 font-semibold">Dikkat: Yedek başka bir oda, proje veya yerel cihazdan geliyor! Hedefi özellikle kontrol edin.</p>':""}
+            <div class="overflow-x-auto"><table class="w-full text-left text-xs sm:text-sm"><thead class="bg-slate-100"><tr><th class="p-2">Kayıt</th><th class="p-2 text-right">Mevcut</th><th class="p-2 text-right">Yedek</th></tr></thead><tbody>
+            ${BACKUP_ARRAYS.map((k,i)=>`<tr class="border-b"><td class="p-2">${BACKUP_LABELS[i]}</td><td class="p-2 text-right">${backupCount(p.target.data,k)}</td><td class="p-2 text-right font-semibold">${backupCount(p.envelope.data,k)}</td></tr>`).join("")}
+            <tr class="border-b"><td class="p-2">Gelir toplamı</td><td class="p-2 text-right">${backupTotal(p.target.data,"revenues")}</td><td class="p-2 text-right font-semibold">${backupTotal(p.envelope.data,"revenues")}</td></tr>
+            <tr class="border-b"><td class="p-2">Gider toplamı</td><td class="p-2 text-right">${backupTotal(p.target.data,"expenses")}</td><td class="p-2 text-right font-semibold">${backupTotal(p.envelope.data,"expenses")}</td></tr>
+            <tr><td class="p-2">Paket / cari</td><td class="p-2 text-right">${esc(backupPackCount(p.target.data))}</td><td class="p-2 text-right font-semibold">${esc(backupPackCount(p.envelope.data))}</td></tr></tbody></table></div>
+            ${p.same?'<p class="text-sm text-emerald-700 font-semibold">Kayıtlar zaten aynı. Mükerrer kayıt oluşturulmayacak.</p>':`
+              <div class="bg-amber-50 border border-amber-200 text-amber-900 rounded-lg p-3 text-sm"><b>Geri yükleme mevcut kayıtları yedek tarihine döndürür.</b> Yeni kayıtların üzerine ekleme yapılmaz. Yedekten sonra girilen kayıtlar hedefte kalmaz; geri yükleme öncesi güvenlik yedeği alın. Bulut odasında tüm ortaklar etkilenir.</div>
+              <button id="backupPreBtn" type="button" ${disabled} class="${buttonClass} bg-slate-900 text-white">${p.target.data===null?"Boş hedefi doğrula":"Mevcut veriyi güvenlik yedeği olarak indir"}</button>
+              ${p.preSaved?`<div class="space-y-3"><label class="flex gap-2 items-start text-sm"><input id="backupConfirmBox" type="checkbox" class="mt-1" ${p.confirmed?"checked":""} ${disabled}> <span>${p.target.data===null?"Hedefin boş olduğunu doğruladım.":"Güvenlik yedeğini indirdim ve sakladım."} Mevcut kayıtların değiştirileceğini anladım.</span></label>
+              <label class="block text-sm">Onay için <b>YÜKLE</b> yazın<input id="backupConfirmText" class="block mt-1 border rounded-lg p-2 w-full sm:w-64" value="${esc(p.typed)}" autocomplete="off" ${disabled}></label>
+              <button id="backupRestoreBtn" type="button" ${backupBusy||!p.confirmed||p.typed!=="YÜKLE"?"disabled":""} class="${buttonClass} bg-rose-700 text-white">Geri yükle</button></div>`:""}`}
+          </div>`:""}
+        </section>
+        ${backupMessage?`<div role="status" class="rounded-lg border p-3 text-sm break-words ${backupError?"bg-rose-50 text-rose-800 border-rose-200":"bg-teal-50 text-teal-900 border-teal-200"}">${esc(backupMessage)}</div>`:""}
+      `;
+    }
+    function bindBackupEvents(){
+      const get=id=>document.getElementById(id);
+      get("backupDownloadBtn")?.addEventListener("click",backupExport);
+      get("backupFile")?.addEventListener("change",e=>backupSelect(e.target.files?.[0]));
+      get("backupCancel")?.addEventListener("click",()=>{if(!backupBusy){backupPreview=null;backupMessage="Geri yükleme iptal edildi. Kayıtlar değişmedi.";backupError=false;render();}});
+      get("backupPreBtn")?.addEventListener("click",backupPreRestore);
+      const update=()=>{const b=get("backupRestoreBtn");if(b)b.disabled=backupBusy||!backupPreview?.preSaved||!backupPreview.confirmed||backupPreview.typed!=="YÜKLE";};
+      get("backupConfirmBox")?.addEventListener("change",e=>{if(backupPreview)backupPreview.confirmed=e.target.checked;update();});
+      get("backupConfirmText")?.addEventListener("input",e=>{if(backupPreview)backupPreview.typed=e.target.value;update();});
+      get("backupRestoreBtn")?.addEventListener("click",backupRestore);
+    }
+
     function render() {
       const rep = computeReport();
       const invs = computePartnerInvestments();
@@ -1604,12 +1924,13 @@
           <div class="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-2">
             <div>
               <h1 class="text-base sm:text-lg font-bold tracking-tight">4 Ortaklı Finans & Yatırım Takip</h1>
-              <p class="text-xs text-slate-300">${syncStatus}</p>
+              <p class="text-xs text-slate-300">${esc(syncStatus)}</p>
+              ${renderBackupReminder()}
             </div>
             <div class="flex items-center gap-2">
               <label class="text-xs text-slate-300">Aktif Ortak:</label>
               <select id="activePartnerSel" class="bg-slate-800 border border-slate-700 text-white text-xs sm:text-sm rounded-lg px-2.5 py-1.5">
-                ${state.partners.map(p => `<option value="${p.id}" ${activePartner === p.id ? "selected" : ""}>${p.name} (${p.id})</option>`).join("")}
+                ${state.partners.map(p => `<option value="${esc(p.id)}" ${activePartner === p.id ? "selected" : ""}>${esc(p.name)} (${esc(p.id)})</option>`).join("")}
               </select>
             </div>
           </div>
@@ -1623,7 +1944,8 @@
                 ["gider", "Gider Girişi"],
                 ["odeme", "İleri Tarihli Ödeme"],
                 ["yatirim", "Yatırım & Kâr"],
-                ["ortaklar", "Ortaklar & Bulut"]
+                ["ortaklar", "Ortaklar & Bulut"],
+                ["yedek", "Yedekleme"]
               ].map(([key, label]) => `
                 <button data-tab="${key}" class="tab-btn whitespace-nowrap px-3 py-2.5 border-b-2 transition ${activeTab === key ? "border-teal-400 text-white bg-slate-900/50" : "border-transparent text-slate-300 hover:text-white"}">${label}</button>
               `).join("")}
@@ -1639,10 +1961,12 @@
           ${activeTab === "odeme" ? renderOdemeTab() : ""}
           ${activeTab === "yatirim" ? renderYatirimTab(invs) : ""}
           ${activeTab === "ortaklar" ? renderOrtaklarTab(invs) : ""}
+          ${activeTab === "yedek" ? renderBackupTab() : ""}
         </main>
       `;
 
       bindEvents();
+      if(activeTab==="yedek")bindBackupEvents();
       if (activeTab === "rapor") renderCharts(rep);
     }
 
@@ -1867,9 +2191,9 @@
                 <tbody class="divide-y divide-slate-100">
                   ${rep.upcomingPayments.length ? rep.upcomingPayments.map(p => `
                     <tr>
-                      <td class="p-2 whitespace-nowrap font-semibold">${p.dueDate}</td>
-                      <td class="p-2">${p.title} <span class="text-xs text-slate-500">(${p.partner})</span></td>
-                      <td class="p-2"><span class="px-2 py-0.5 rounded text-xs ${p.status === "Ödendi" ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}">${p.status}</span></td>
+                      <td class="p-2 whitespace-nowrap font-semibold">${esc(p.dueDate)}</td>
+                      <td class="p-2">${esc(p.title)} <span class="text-xs text-slate-500">(${esc(p.partner)})</span></td>
+                      <td class="p-2"><span class="px-2 py-0.5 rounded text-xs ${p.status === "Ödendi" ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}">${esc(p.status)}</span></td>
                       <td class="p-2 text-right font-semibold tabular-nums">${fmtTL(p.amount)}</td>
                     </tr>
                   `).join("") : `<tr><td colspan="4" class="p-4 text-center text-slate-400">Planlı ödeme yok.</td></tr>`}
@@ -2669,14 +2993,14 @@
             <tbody class="divide-y divide-slate-100">
               ${state.scheduledPayments.map(p => `
                 <tr>
-                  <td class="p-3 whitespace-nowrap font-semibold">${p.dueDate}</td>
-                  <td class="p-3">${p.title} <span class="text-xs text-slate-500">(${p.category})</span></td>
-                  <td class="p-3 whitespace-nowrap">${p.partner}</td>
+                  <td class="p-3 whitespace-nowrap font-semibold">${esc(p.dueDate)}</td>
+                  <td class="p-3">${esc(p.title)} <span class="text-xs text-slate-500">(${esc(p.category)})</span></td>
+                  <td class="p-3 whitespace-nowrap">${esc(p.partner)}</td>
                   <td class="p-3 text-right font-bold tabular-nums">${fmtTL(p.amount)}</td>
-                  <td class="p-3"><span class="px-2 py-0.5 rounded text-xs ${p.status === "Ödendi" ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}">${p.status}</span></td>
+                  <td class="p-3"><span class="px-2 py-0.5 rounded text-xs ${p.status === "Ödendi" ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}">${esc(p.status)}</span></td>
                   <td class="p-3 text-right space-x-2 whitespace-nowrap">
-                    ${p.status !== "Ödendi" ? `<button data-mark-paid="${p.id}" class="bg-emerald-600 hover:bg-emerald-700 text-white text-xs px-2.5 py-1 rounded">Ödendi & Gidere Aktar</button>` : ""}
-                    <button data-del-pay="${p.id}" class="text-rose-600 hover:underline text-xs">Sil</button>
+                    ${p.status !== "Ödendi" ? `<button data-mark-paid="${esc(p.id)}" class="bg-emerald-600 hover:bg-emerald-700 text-white text-xs px-2.5 py-1 rounded">Ödendi & Gidere Aktar</button>` : ""}
+                    <button data-del-pay="${esc(p.id)}" class="text-rose-600 hover:underline text-xs">Sil</button>
                   </td>
                 </tr>
               `).join("")}
@@ -2692,8 +3016,8 @@
           ${invs.map(p => `
             <div class="bg-white rounded-xl border border-slate-200 p-4 space-y-2">
               <div class="flex items-center justify-between">
-                <span class="font-bold text-slate-900">${p.name}</span>
-                <span class="text-xs px-2 py-0.5 rounded bg-slate-100 text-slate-600">${p.id}</span>
+                <span class="font-bold text-slate-900">${esc(p.name)}</span>
+                <span class="text-xs px-2 py-0.5 rounded bg-slate-100 text-slate-600">${esc(p.id)}</span>
               </div>
               <div class="text-xs text-slate-500 flex justify-between"><span>Başlangıç Yatırımı:</span><b class="tabular-nums">${fmtTL(p.base)}</b></div>
               <div class="text-xs text-slate-500 flex justify-between"><span>Ek Harcama / Yatırım (+):</span><b class="text-amber-700 tabular-nums">+${fmtTL(p.extra)}</b></div>
@@ -2715,7 +3039,7 @@
           <div>
             <label class="block text-xs font-semibold text-slate-600 mb-1">Ortak</label>
             <select name="partner" class="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-sm">
-              ${state.partners.map(p => `<option value="${p.id}" ${activePartner === p.id ? "selected" : ""}>${p.name} (${p.id})</option>`).join("")}
+              ${state.partners.map(p => `<option value="${esc(p.id)}" ${activePartner === p.id ? "selected" : ""}>${esc(p.name)} (${esc(p.id)})</option>`).join("")}
               <option value="ALL_4">4 Ortağa Eşit Böl</option>
             </select>
           </div>
@@ -2747,12 +3071,12 @@
             <tbody class="divide-y divide-slate-100">
               ${[...state.capitalMovements].reverse().map(m => `
                 <tr>
-                  <td class="p-3 whitespace-nowrap">${m.date}</td>
-                  <td class="p-3 whitespace-nowrap">${m.partner}</td>
-                  <td class="p-3 whitespace-nowrap"><span class="px-2 py-0.5 rounded text-xs font-semibold ${m.type.includes("+") ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800"}">${m.type}</span></td>
-                  <td class="p-3">${m.desc || "-"}</td>
+                  <td class="p-3 whitespace-nowrap">${esc(m.date)}</td>
+                  <td class="p-3 whitespace-nowrap">${esc(m.partner)}</td>
+                  <td class="p-3 whitespace-nowrap"><span class="px-2 py-0.5 rounded text-xs font-semibold ${m.type.includes("+") ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800"}">${esc(m.type)}</span></td>
+                  <td class="p-3">${esc(m.desc || "-")}</td>
                   <td class="p-3 text-right font-bold tabular-nums">${fmtTL(m.amount)}</td>
-                  <td class="p-3 text-right"><button data-del-cap="${m.id}" class="text-rose-600 hover:underline text-xs">Sil</button></td>
+                  <td class="p-3 text-right"><button data-del-cap="${esc(m.id)}" class="text-rose-600 hover:underline text-xs">Sil</button></td>
                 </tr>
               `).join("")}
             </tbody>
@@ -2768,8 +3092,8 @@
             <h2 class="text-sm font-bold text-slate-800">4 Ortak Bilgileri ve Başlangıç Yatırımı</h2>
             ${invs.map((p, idx) => `
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 items-center border-b border-slate-100 pb-2">
-                <input data-p-idx="${idx}" data-p-field="name" type="text" value="${p.name}" class="p-edit border border-slate-300 rounded px-2.5 py-1.5 text-sm" />
-                <input data-p-idx="${idx}" data-p-field="role" type="text" value="${p.role}" class="p-edit border border-slate-300 rounded px-2.5 py-1.5 text-sm" />
+                <input data-p-idx="${idx}" data-p-field="name" type="text" value="${esc(p.name)}" class="p-edit border border-slate-300 rounded px-2.5 py-1.5 text-sm" />
+                <input data-p-idx="${idx}" data-p-field="role" type="text" value="${esc(p.role)}" class="p-edit border border-slate-300 rounded px-2.5 py-1.5 text-sm" />
                 <input data-p-idx="${idx}" data-p-field="initialInvestment" type="number" step="0.01" value="${p.initialInvestment}" class="p-edit border border-slate-300 rounded px-2.5 py-1.5 text-sm" />
               </div>
             `).join("")}
@@ -2797,6 +3121,8 @@
 
       document.querySelectorAll(".tab-btn").forEach(btn => {
         btn.addEventListener("click", () => {
+          if(backupBusy)return;
+          if(activeTab==="yedek"&&btn.dataset.tab!=="yedek"){backupPreview=null;backupMessage="";backupError=false;}
           if(activeTab==="gider"&&btn.dataset.tab!=="gider"){selectedExpenseIds.clear();expenseDeleteNotice="";expenseDeleteError=false;}
           activeTab = btn.dataset.tab; render();
         });
