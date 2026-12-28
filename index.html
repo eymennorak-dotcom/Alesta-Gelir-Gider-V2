@@ -773,6 +773,9 @@
       const snapshot=expenseExportSnapshot(expenseRows,"Seçili rapor tarih aralığı",start,end);
       const sum=key=>rows.reduce((a,r)=>a+r[key],0);
       const summary=[...snapshot.summary,["Satış cirosu (TL)",sum("sales")],["Sermaye (TL)",sum("capital")],["Toplam gelir (TL)",sum("incomeTotal")],["Gelir − gider (TL)",sum("incomeTotal")-snapshot.total]];
+      const recon=computeMoneyReconciliation(sum("incomeTotal")-snapshot.total,start,end);
+      const value=n=>n===null?"Veri yok":n/100;
+      summary.push(["Kapıda ödeme (TL)",value(recon.door)],["Carideki tutar (TL)",value(recon.cari)],["Cari bakiye tarihi",recon.balanceDate||"Veri yok"],["Cariye akması gereken paket tutarı (TL)",value(recon.waiting)],["Bankada + peşin olması gereken (TL)",value(recon.expected)],["Para mutabakatı notu",recon.notes.join(" | ")||"Kapıda ödemelerin tümü düşülür; bekleyen online satış kesin alacak değildir."]);
       const headers=["Tarih","Restoran Cirosu (TL)","Paket Servis Cirosu (TL)","Satış Cirosu (TL)","Sermaye Ödemesi (TL)","Toplam Gelir (TL)","Restoran Fiş","Paket Servis Fiş","Toplam Fiş","Fiş Başı Ortalama (TL)","Toplam Gider (TL)","Gider Kayıt Adedi","Gelir − Gider (TL)"];
       const detail=rows.map(r=>[r.date,r.restaurant,r.delivery,r.sales,r.capital,r.incomeTotal,r.restTickets,r.packTickets,r.tickets,r.average,r.expenseTotal,r.expenseCount,r.net]);
       return downloadWorkbook(`gelir_gider_raporu_${start}_${end}`,wb=>{
@@ -944,7 +947,43 @@
       return String(v??"").trim();
     };
     const packKnownCustomer=r=>r.customer||"";
+    // TAB ekstresindeki Bakiye, TAB'ın bakışıdır (borç - alacak).
+    // Mutabakatta restoran alacağı pozitif, restoran borcu negatif gösterilir.
+    // Son bakiye ve toplam satırı uyuşmayan dosyada bakiye tahmin edilmez.
+    function packStatementBalances(rows,hi,h){
+      const di=h.indexOf("tarih"),de=h.indexOf("aciklama"),bi=h.indexOf("borc"),ci=h.indexOf("alacak"),bai=h.indexOf("bakiye");
+      if(bai<0)return [];
+      const values=new Map();let last="",footer=null;
+      for(const row of rows.slice(hi+1)){
+        const date=importDate(row[di]),raw=row[bai];
+        if(!date){
+          if(headerNorm(row[de])==="toplam"||headerNorm(row[di])==="toplam"){
+            const nums=[row[bi],row[ci],raw];
+            if(nums.every(v=>String(v??"").trim()!==""&&Number.isFinite(amountTR(v)))){
+              const [debit,credit,balance]=nums.map(v=>cents(amountTR(v)));
+              if(debit-credit===balance)footer=balance;
+            }
+          }
+          continue;
+        }
+        if((last&&date<last)||String(raw??"").trim()===""||!Number.isFinite(amountTR(raw)))return [];
+        last=date;values.set(date,cents(amountTR(raw)));
+      }
+      if(!last||footer===null||values.get(last)!==footer)return [];
+      return [...values].map(([date,balance])=>({date,amount:-balance,statementEnd:last}));
+    }
+    function mergeCariBalances(previous,incoming){
+      const values=new Map();
+      for(const row of [...(previous||[]),...(incoming||[])]){
+        if(!row||!importDate(row.date)||!importDate(row.statementEnd)||row.date>row.statementEnd||!Number.isSafeInteger(row.amount))continue;
+        const prior=values.get(row.date);
+        // Örtüşen ekstrelerde kapsamı daha ileri olan belge tercih edilir.
+        if(!prior||row.statementEnd>=prior.statementEnd)values.set(row.date,row);
+      }
+      return [...values.values()].sort((a,b)=>a.date.localeCompare(b.date));
+    }
     function parsePackageRecords(orderFiles,cariFiles){
+      const cariBalances=[];
       const maps={order:new Map(),cari:new Map()},duplicates={order:0,cari:0},duplicateAlerts=new Map(),branches=new Set(),customers=new Set();
       const add=r=>{
         const map=maps[r.type],prior=map.get(r.key);
@@ -992,6 +1031,7 @@
           if(hi<0)continue;
           recognized=true;
           const h=rows[hi].map(headerNorm),idx=k=>h.indexOf(k),di=idx("tarih"),si=idx("fisno"),de=idx("aciklama"),bi=idx("borc"),ci=idx("alacak"),ni=idx("nedenkodu"),dc=idx("dokumanno");
+          cariBalances.push(...packStatementBalances(rows,hi,h));
           const custRow=rows.find(r=>r.some(v=>headerNorm(v)==="musterino"));
           const cust=custRow?.find(v=>String(v??"").trim()&&headerNorm(v)!=="musterino");
           if(!cust)throw Error(file.name+": Müşteri No. bulunamadı. Aynı cari fişin güvenli takibi için orijinal ekstreyi seçin.");
@@ -1017,7 +1057,7 @@
       if(customers.size>1)throw Error("Cari dosyalarında birden fazla müşteri numarası var.");
       if(orderFiles.length&&!maps.order.size)throw Error("Seçilen sipariş dosyalarında tarihli kayıt bulunamadı.");
       if(cariFiles.length&&!maps.cari.size)throw Error("Seçilen cari dosyalarında tarihli kayıt bulunamadı.");
-      return {orders:[...maps.order.values()],caris:[...maps.cari.values()],duplicates,duplicateAlerts:[...duplicateAlerts.values()],orderFiles:orderFiles.map(f=>f.name),cariFiles:cariFiles.map(f=>f.name)};
+      return {orders:[...maps.order.values()],caris:[...maps.cari.values()],cariBalances:mergeCariBalances([],cariBalances),duplicates,duplicateAlerts:[...duplicateAlerts.values()],orderFiles:orderFiles.map(f=>f.name),cariFiles:cariFiles.map(f=>f.name)};
     }
     function packLedgerEmpty(){return {version:2,orders:[],caris:[],history:[],duplicateAlerts:[],referenceAlerts:[],orderFiles:[],cariFiles:[]};}
     function packLedgerValidate(ledger){
@@ -1181,6 +1221,8 @@
     function createPackageImport(orderFiles,cariFiles,oldLedger=null,oldReport=null,decisions={}){
       const parsed=parsePackageRecords(orderFiles,cariFiles),merged=mergePackageRecords(oldLedger,parsed,decisions);
       const report=aggregatePackageLedger(merged.ledger,merged.summary);
+      // Küçük bakiye özetleri paket raporuyla birlikte saklanır; eski arşiv değişmez.
+      report.cariBalances=mergeCariBalances(oldReport?.cariBalances,parsed.cariBalances);
       report.checks=buildPackageIssues(merged.ledger,report);
       report.reviewed=packReviewMap(report,oldReport?.reviewed);
       report.lastImport={...merged.summary,at:new Date().toISOString(),migrated:!!oldReport&&!oldLedger};
@@ -1271,6 +1313,83 @@
         return {...report,rows:packageCheckCache.adjustedRows};
       return report;
     };
+    // Banka + peşin mutabakatı: yalnız kayıtlı rapor ve seçili tarih aralığı.
+    // Taslak paket raporu ve paket sekmesinin filtreleri bu hesabı etkilemez.
+    let moneyReconCache=null;
+    function reconcileSaleBounds(report,ledger,end){
+      const firstSale={},lastSale={};
+      for(const r of ledger.caris){
+        if(r.kind!=="Satış"||!r.platform||r.platform==="Ortak platform komisyonu"||!r.date||r.date>end||!r.post||r.post>end)continue;
+        if(!firstSale[r.platform]||r.date<firstSale[r.platform])firstSale[r.platform]=r.date;
+        if(!lastSale[r.platform]||r.date>lastSale[r.platform])lastSale[r.platform]=r.date;
+      }
+      return {...report,firstSale,lastSale};
+    }
+    function ensureMoneyReconLedger(report){
+      const scope=roomScope();
+      if(moneyReconCache?.report===report.id&&moneyReconCache?.scope===scope)return moneyReconCache;
+      const cache={report:report.id,scope,ledger:null,loading:true,error:""};moneyReconCache=cache;
+      packDecodeLedger(report).then(ledger=>{cache.ledger=ledger;}).catch(e=>{cache.error=e.message;}).finally(()=>{
+        cache.loading=false;
+        if(moneyReconCache===cache&&roomScope()===scope&&activeTab==="rapor")render();
+      });
+      return cache;
+    }
+    function computeMoneyReconciliation(net,start=rangeStart,end=rangeEnd){
+      const report=state.packageReport,notes=[];
+      const result={net:cents(net),door:null,cari:null,waiting:null,expected:null,balanceDate:"",orderEnd:"",cariEnd:"",notes};
+      if(!start||!end||start>end){notes.push("Geçerli bir tarih aralığı seçin.");return result;}
+      if(!report?.rows?.length){notes.push("Paket Raporu'na sipariş ve cari ekstre dosyalarını yükleyip kaydedin. Eksik veriler sıfır kabul edilmez.");return result;}
+      result.orderEnd=report.end;result.cariEnd=report.cariEnd;
+      const rows=report.rows.filter(r=>r.date>=start&&r.date<=end);
+      if(end<report.start||start>report.end){
+        notes.push("Seçili dönemde sipariş arşivi kapsamı yok; kapıda ve bekleyen satış tutarı bilinmiyor.");
+      }else{
+        result.door=rows.reduce((a,r)=>a+(Number(r.door)||0),0);
+        let asOf=report;
+        if(report.cariEnd&&end<report.cariEnd){
+          if(packageHasLedger(report)){
+            const cache=ensureMoneyReconLedger(report);
+            if(cache.ledger)asOf=reconcileSaleBounds(report,cache.ledger,end);
+            else{asOf=null;notes.push(cache.error?"Geçmiş cari durumu okunamadı. Paket arşivini kontrol edin.":"Geçmiş cari durumu okunuyor…");}
+          }else{asOf=null;notes.push("Geçmiş tarih için işlem arşivi gerekli; güncel cari durumu geçmişe uygulanmadı.");}
+        }
+        if(asOf)result.waiting=packTotals(rows.map(r=>packCalculated(r,asOf))).waitingOnline;
+        if(start<report.start||end>report.end)notes.push("Sipariş arşivi "+shortDate(report.start)+" – "+shortDate(report.end)+". Bu kapsam dışındaki siparişler hesapta yok.");
+        const unknown=rows.reduce((a,r)=>a+(Number(r.unknown)||0),0);
+        if(unknown)notes.push("Ödeme tipi belirsiz "+packMoney(unknown)+" paket tutarı kapıda/bekleyen ayrımına dahil değil.");
+      }
+      const balance=mergeCariBalances([],report.cariBalances).filter(r=>r.date<=end).at(-1);
+      if(balance){
+        result.cari=balance.amount;result.balanceDate=balance.date;
+        if(end>balance.statementEnd)notes.push("Cari bakiye "+shortDate(balance.date)+" itibarıyla; daha güncel ekstre yok. Sonuç yüklenen verilerle tahminidir.");
+      }else notes.push("Bu tarih için cari bakiye bulunmuyor. Bakiye sütunlu orijinal TAB ekstresini Paket Raporu'nda yeniden yükleyip kaydedin.");
+      if(result.door!==null&&result.waiting!==null&&result.cari!==null)result.expected=result.net-result.door-result.cari-result.waiting;
+      return result;
+    }
+    function renderMoneyReconciliation(net){
+      const r=computeMoneyReconciliation(net),money=n=>n===null?"—":packMoney(n);
+      const item=(label,value,detail="")=>`<div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 py-2 border-b border-slate-200/70"><div class="text-sm text-slate-700 font-medium">${label}${detail?`<div class="text-xs font-normal text-slate-500 mt-0.5">${detail}</div>`:""}</div><b class="text-sm tabular-nums whitespace-nowrap text-slate-900">${money(value)}</b></div>`;
+      return `<section id="moneyReconciliation" aria-label="Para mutabakatı" class="bg-slate-50 rounded-xl border border-slate-200 p-3 sm:p-4 space-y-3">
+        <div class="flex flex-wrap gap-2 justify-between items-center"><h3 class="text-sm font-bold text-slate-900">Para Mutabakatı · Banka + Peşin</h3><span class="text-xs text-slate-500">${shortDate(rangeStart)} – ${shortDate(rangeEnd)}</span></div>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 md:items-center">
+          <div>
+            ${item("Toplam Gelir − Gider Farkı",r.net,"Sermaye dahil")}
+            ${item("− Kapıda Ödeme",r.door,"Teslim edilen kapıda ödemeli paket siparişleri")}
+            ${item("− Carideki Tutar",r.cari,r.balanceDate?"TAB bakiye tarihi: "+shortDate(r.balanceDate)+" · Alacak (+), borç (−)":"TAB ekstresindeki gerçek bakiye")}
+            ${item("− Cariye Akması Gereken Paket Tutarı",r.waiting,"Paket raporu: cari kaydı beklenen online satış")}
+          </div>
+          <div class="rounded-xl border-2 border-teal-200 bg-teal-50 p-4">
+            <div class="text-sm font-semibold text-teal-900">Bankada + Peşin (Kasada) Olması Gereken Tutar</div>
+            <div class="text-2xl sm:text-3xl font-bold tabular-nums mt-2 break-words ${r.expected===null?"text-slate-500":r.expected<0?"text-rose-700":"text-teal-800"}">${money(r.expected)}</div>
+            <div class="text-xs text-teal-900 mt-2">Gelir − gider − kapıda ödeme − cari tutar − beklenen paket tutarı</div>
+            ${r.expected===null?'<div class="text-xs text-amber-800 mt-2 font-semibold">Veri eksik; hesaplanamadı.</div>':r.notes.length?'<div class="text-xs text-amber-800 mt-2 font-semibold">Yüklenen kayıtlarla tahmini tutar</div>':""}
+          </div>
+        </div>
+        ${r.notes.length?`<div class="rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 p-2.5">${r.notes.map(n=>`<div>${esc(n)}</div>`).join("")}</div>`:""}
+        <p class="text-xs text-slate-500">Kapıda ödemelerin tümü düşülür; bankaya veya kasaya geçmiş olanlar varsa ayrıca kontrol edin. Bekleyen online satış kesin alacak değildir. Cari tutar, dönem içi net hareket değil, bitiş tarihindeki (ya da son ekstre tarihindeki) bakiyedir.</p>
+      </section>`;
+    }
     function packView(report){
       if(!report)return {rows:[],total:packTotals([]),daily:[],platforms:[]};
       if(packageViewId!==report.id){packageViewId=report.id;packageStart=report.start;packageEnd=report.end;packagePlatformFilter="all";packageDetail="daily";}
@@ -1448,6 +1567,7 @@
           <div><label class="block text-xs font-semibold text-slate-500 mb-1" for="packPlatform">Platform</label><select id="packPlatform" class="${inputCls}"><option value="all">Tümü</option>${platforms.map(p=>`<option value="${esc(p)}" ${p===packagePlatformFilter?"selected":""}>${esc(p)}</option>`).join("")}</select></div>
           <div><label class="block text-xs font-semibold text-slate-500 mb-1" for="packDetail">Görünüm</label><select id="packDetail" class="${inputCls}"><option value="daily" ${packageDetail==="daily"?"selected":""}>Günlük toplam</option><option value="platform" ${packageDetail==="platform"?"selected":""}>Gün + platform</option></select></div>
         </div>
+        ${(()=>{const b=mergeCariBalances([],report.cariBalances).at(-1);return b?`<p class="text-xs text-slate-600">TAB gerçek cari bakiyesi (${shortDate(b.date)}): <b>${packMoney(b.amount)}</b> · Alacak (+), borç (−). Rapor Ekranı'nda kullanılır.</p>`:'<p class="text-xs text-amber-800">Cari bakiye arşivi henüz yok. Bakiye sütunlu orijinal TAB ekstresini yükleyip kaydedin.</p>';})()}
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div class="rounded-xl border-2 border-teal-200 bg-teal-50 p-4"><div class="text-sm font-semibold text-teal-900">Kontrol farkı (eşleşen) · Ana gösterge</div><div class="text-2xl font-bold tabular-nums mt-1 ${totals.matched===null?"text-slate-500":totals.matched===0?"text-emerald-700":"text-rose-700"}">${totals.matched===null?"—":packMoney(totals.matched)}</div><p class="text-xs text-teal-900 mt-1">Karşılaştırılabilen günlerde online satış − stopaj hariç cari net. İade ve düzeltmeler doğrulanmalıdır.</p></div>
           <div class="rounded-xl border border-amber-200 bg-amber-50 p-4"><div class="text-sm font-semibold text-amber-900">Cari kaydı beklenen online satış</div><div class="text-2xl font-bold tabular-nums text-amber-900 mt-1">${packMoney(totals.waitingOnline)}</div><p class="text-xs text-amber-900 mt-1">Cari satış kaydı bulunmayan veya ilk/son cari satış tarihinin dışındaki online satışlar. Kesin ödenmemiş alacak değildir.</p></div>
@@ -1688,6 +1808,7 @@
       if(p!==null){
         backupAssert(backupPlain(p)&&typeof p.id==="string"&&Array.isArray(p.rows)&&Array.isArray(p.orderFiles)&&Array.isArray(p.cariFiles)&&Array.isArray(p.adjustments)&&backupPlain(p.stats)&&backupPlain(p.lastSale)&&backupPlain(p.firstSale),"Paket / cari raporu eksik veya geçersiz.");
         backupAssert(p.rows.every(r=>backupPlain(r)&&backupValidDate(r.date)&&typeof r.platform==="string"),"Paket günlük kayıtları geçersiz.");
+        if(p.cariBalances!==undefined)backupAssert(Array.isArray(p.cariBalances)&&p.cariBalances.every(r=>backupPlain(r)&&backupValidDate(r.date)&&backupValidDate(r.statementEnd)&&r.date<=r.statementEnd&&Number.isSafeInteger(r.amount)),"Cari bakiye özeti geçersiz.");
         if(p.ledgerVersion)backupAssert(p.ledgerVersion===2&&["gzip-base64","json"].includes(p.ledgerEncoding)&&typeof p.ledgerData==="string"&&p.ledgerData.length>0,"Paket işlem arşivi eksik veya uyumsuz.");
       }
       return d;
@@ -2089,6 +2210,7 @@
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Gelir − Gider</div><b class="text-base ${netTotal >= 0 ? "text-emerald-700" : "text-rose-700"}">${fmtTL(netTotal)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Fiş / Fiş Başı</div><b class="text-base">${tickets.toLocaleString("tr-TR")} / ${ticketedCount ? fmtTL(rangeAverageTicket) : "—"}</b></div>
             </div>
+            ${renderMoneyReconciliation(netTotal)}
             ${renderRevenueCalendar()}
             <div class="overflow-x-auto"><table class="w-full text-xs sm:text-sm text-left"><thead class="bg-slate-100 text-slate-600"><tr><th class="p-2">Tarih</th><th class="p-2 text-right">Restoran</th><th class="p-2 text-right">Paket Servis</th><th class="p-2 text-right">Satış Cirosu</th><th class="p-2 text-right">Sermaye</th><th class="p-2 text-right">Toplam Gelir</th><th class="p-2 text-right">Fiş</th><th class="p-2 text-right">Fiş Başı</th></tr></thead><tbody class="divide-y divide-slate-100">${rows.map(r => `<tr><td class="p-2">${r.date}</td><td class="p-2 text-right">${fmtTL(r.restaurant)}</td><td class="p-2 text-right">${fmtTL(r.delivery)}</td><td class="p-2 text-right">${fmtTL(r.sales)}</td><td class="p-2 text-right text-indigo-700">${fmtTL(r.capital)}</td><td class="p-2 text-right font-semibold">${fmtTL(r.incomeTotal)}</td><td class="p-2 text-right">${r.tickets}</td><td class="p-2 text-right">${r.tickets ? fmtTL(r.average) : "—"}</td></tr>`).join("") || `<tr><td colspan="8" class="p-4 text-center text-slate-400">Bu tarih aralığında gelir kaydı yok.</td></tr>`}</tbody></table></div>`;
           })()}
