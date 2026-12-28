@@ -773,15 +773,17 @@
       const snapshot=expenseExportSnapshot(expenseRows,"Seçili rapor tarih aralığı",start,end);
       const sum=key=>rows.reduce((a,r)=>a+r[key],0);
       const summary=[...snapshot.summary,["Satış cirosu (TL)",sum("sales")],["Sermaye (TL)",sum("capital")],["Toplam gelir (TL)",sum("incomeTotal")],["Gelir − gider (TL)",sum("incomeTotal")-snapshot.total]];
-      const recon=computeMoneyReconciliation(sum("incomeTotal")-snapshot.total,start,end);
+      // Mutabakat, seçili rapor aralığından bağımsızdır; Excel'de ayrı sekme ve kendi tarihleri.
+      const recon=currentMoneyReconciliation();
       const value=n=>n===null?"Veri yok":n/100;
-      summary.push(["Kapıda ödeme (TL)",value(recon.door)],["Carideki tutar (TL)",value(recon.cari)],["Cari bakiye tarihi",recon.balanceDate||"Veri yok"],["Cariye akması gereken paket tutarı (TL)",value(recon.waiting)],["Bankada + peşin olması gereken (TL)",value(recon.expected)],["Para mutabakatı notu",recon.notes.join(" | ")||"Kapıda ödemelerin tümü düşülür; bekleyen online satış kesin alacak değildir."]);
+      const reconciliationRows=[["Başlangıç (sabit)",recon.start],["Bitiş (bugün)",recon.end],["Toplam gelir − gider farkı (TL)",value(recon.net)],["Kapıda ödeme (TL)",value(recon.door)],["Carideki tutar (TL)",value(recon.cari)],["Cari bakiye tarihi",recon.balanceDate||"Veri yok"],["Cariye akması gereken paket tutarı (TL)",value(recon.waiting)],["Bankada + peşin olması gereken (TL)",value(recon.expected)],["Para mutabakatı notu",recon.notes.join(" | ")||"Kapıda ödemelerin tümü düşülür; bekleyen online satış kesin alacak değildir."]];
       const headers=["Tarih","Restoran Cirosu (TL)","Paket Servis Cirosu (TL)","Satış Cirosu (TL)","Sermaye Ödemesi (TL)","Toplam Gelir (TL)","Restoran Fiş","Paket Servis Fiş","Toplam Fiş","Fiş Başı Ortalama (TL)","Toplam Gider (TL)","Gider Kayıt Adedi","Gelir − Gider (TL)"];
       const detail=rows.map(r=>[r.date,r.restaurant,r.delivery,r.sales,r.capital,r.incomeTotal,r.restTickets,r.packTickets,r.tickets,r.average,r.expenseTotal,r.expenseCount,r.net]);
       return downloadWorkbook(`gelir_gider_raporu_${start}_${end}`,wb=>{
         addExcelSummary(wb,summary);
         addExcelSheet(wb,"Günlük gelir ve gider",headers,detail);
         addExpenseSheet(wb,snapshot.detail);
+        addExcelSheet(wb,"Para Mutabakatı",["Kalem","Değer (TL) / tarih"],reconciliationRows,[50,40]);
       });
     }
 
@@ -1313,7 +1315,7 @@
         return {...report,rows:packageCheckCache.adjustedRows};
       return report;
     };
-    // Banka + peşin mutabakatı: yalnız kayıtlı rapor ve seçili tarih aralığı.
+    // Banka + peşin mutabakatı: açılış tarihinden Türkiye saatiyle bugüne kadar.
     // Taslak paket raporu ve paket sekmesinin filtreleri bu hesabı etkilemez.
     let moneyReconCache=null;
     function reconcileSaleBounds(report,ledger,end){
@@ -1335,9 +1337,9 @@
       });
       return cache;
     }
-    function computeMoneyReconciliation(net,start=rangeStart,end=rangeEnd){
+    function computeMoneyReconciliation(net,start,end){
       const report=state.packageReport,notes=[];
-      const result={net:cents(net),door:null,cari:null,waiting:null,expected:null,balanceDate:"",orderEnd:"",cariEnd:"",notes};
+      const result={start,end,net:cents(net),door:null,cari:null,waiting:null,expected:null,balanceDate:"",orderEnd:"",cariEnd:"",notes};
       if(!start||!end||start>end){notes.push("Geçerli bir tarih aralığı seçin.");return result;}
       if(!report?.rows?.length){notes.push("Paket Raporu'na sipariş ve cari ekstre dosyalarını yükleyip kaydedin. Eksik veriler sıfır kabul edilmez.");return result;}
       result.orderEnd=report.end;result.cariEnd=report.cariEnd;
@@ -1367,11 +1369,19 @@
       if(result.door!==null&&result.waiting!==null&&result.cari!==null)result.expected=result.net-result.door-result.cari-result.waiting;
       return result;
     }
-    function renderMoneyReconciliation(net){
-      const r=computeMoneyReconciliation(net),money=n=>n===null?"—":packMoney(n);
+    const MONEY_RECON_START="2026-11-10";
+    function currentMoneyReconciliation(){
+      const start=MONEY_RECON_START,end=calendarToday();
+      const expenses=getExpenseRows(start,end);
+      const rows=getRangeReportRows(start,end,expenses);
+      const net=rows.reduce((sum,r)=>sum+r.incomeTotal,0)-sumExpenses(expenses);
+      return computeMoneyReconciliation(net,start,end);
+    }
+    function renderMoneyReconciliation(){
+      const r=currentMoneyReconciliation(),money=n=>n===null?"—":packMoney(n);
       const item=(label,value,detail="")=>`<div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 py-2 border-b border-slate-200/70"><div class="text-sm text-slate-700 font-medium">${label}${detail?`<div class="text-xs font-normal text-slate-500 mt-0.5">${detail}</div>`:""}</div><b class="text-sm tabular-nums whitespace-nowrap text-slate-900">${money(value)}</b></div>`;
       return `<section id="moneyReconciliation" aria-label="Para mutabakatı" class="bg-slate-50 rounded-xl border border-slate-200 p-3 sm:p-4 space-y-3">
-        <div class="flex flex-wrap gap-2 justify-between items-center"><h3 class="text-sm font-bold text-slate-900">Para Mutabakatı · Banka + Peşin</h3><span class="text-xs text-slate-500">${shortDate(rangeStart)} – ${shortDate(rangeEnd)}</span></div>
+        <div class="flex flex-wrap gap-2 justify-between items-center"><h3 class="text-sm font-bold text-slate-900">Para Mutabakatı · Banka + Peşin</h3><span class="text-xs text-slate-500">${shortDate(r.start)} – ${shortDate(r.end)} · Açılıştan bugüne</span></div>
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4 md:items-center">
           <div>
             ${item("Toplam Gelir − Gider Farkı",r.net,"Sermaye dahil")}
@@ -2210,8 +2220,8 @@
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Gelir − Gider</div><b class="text-base ${netTotal >= 0 ? "text-emerald-700" : "text-rose-700"}">${fmtTL(netTotal)}</b></div>
               <div class="bg-slate-50 rounded-lg p-3"><div class="text-slate-500">Toplam Fiş / Fiş Başı</div><b class="text-base">${tickets.toLocaleString("tr-TR")} / ${ticketedCount ? fmtTL(rangeAverageTicket) : "—"}</b></div>
             </div>
-            ${renderMoneyReconciliation(netTotal)}
             ${renderRevenueCalendar()}
+            ${renderMoneyReconciliation()}
             <div class="overflow-x-auto"><table class="w-full text-xs sm:text-sm text-left"><thead class="bg-slate-100 text-slate-600"><tr><th class="p-2">Tarih</th><th class="p-2 text-right">Restoran</th><th class="p-2 text-right">Paket Servis</th><th class="p-2 text-right">Satış Cirosu</th><th class="p-2 text-right">Sermaye</th><th class="p-2 text-right">Toplam Gelir</th><th class="p-2 text-right">Fiş</th><th class="p-2 text-right">Fiş Başı</th></tr></thead><tbody class="divide-y divide-slate-100">${rows.map(r => `<tr><td class="p-2">${r.date}</td><td class="p-2 text-right">${fmtTL(r.restaurant)}</td><td class="p-2 text-right">${fmtTL(r.delivery)}</td><td class="p-2 text-right">${fmtTL(r.sales)}</td><td class="p-2 text-right text-indigo-700">${fmtTL(r.capital)}</td><td class="p-2 text-right font-semibold">${fmtTL(r.incomeTotal)}</td><td class="p-2 text-right">${r.tickets}</td><td class="p-2 text-right">${r.tickets ? fmtTL(r.average) : "—"}</td></tr>`).join("") || `<tr><td colspan="8" class="p-4 text-center text-slate-400">Bu tarih aralığında gelir kaydı yok.</td></tr>`}</tbody></table></div>`;
           })()}
         </section>
